@@ -1,0 +1,87 @@
+name: Publish package
+
+# Builds a release's container image, tests it, and publishes it to GitHub Packages.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to package, such as v1.0.0
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: package
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  IMAGE: ghcr.io/derekseaman/ruckus-one-mcp
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check the release tag
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+
+      - name: Get the Dockerfile
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the release's code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          path: release
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and test
+        run: |
+          grep -qx "version = \"${TAG#v}\"" release/pyproject.toml
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --load -t "test:$arch" -f Dockerfile release
+            docker run --rm --platform "linux/$arch" -v "$PWD/release/tests:/app/tests:ro" \
+              --entrypoint python "test:$arch" tests/test_lookups.py
+            # Start it as an MCP client would, and list its tools
+            tools=$({
+              echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+              echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+              echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+              sleep 20
+            } | docker run --rm -i --platform "linux/$arch" "test:$arch" \
+              | jq -s 'map(select(.id == 2))[0].result.tools | length')
+            echo "$arch: $tools tools"
+            [ "$tools" -eq "$(grep -c '^@mcp.tool' release/ruckus_one.py)" ]
+          done
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${TAG#v}
+          tags=(-t "$IMAGE:$version")
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$TAG" ]; then
+            tags+=(-t "$IMAGE:${version%.*}" -t "$IMAGE:${version%%.*}" -t "$IMAGE:latest")
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          labels=(
+            "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+            "org.opencontainers.image.description=MCP server for RUCKUS One: lookups and previewed changes"
+            "org.opencontainers.image.licenses=MIT"
+            "org.opencontainers.image.version=$version"
+            "org.opencontainers.image.revision=$(git -C release rev-parse HEAD)"
+          )
+          args=()
+          for label in "${labels[@]}"; do
+            args+=(--label "$label" --annotation "index:$label")
+          done
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            "${tags[@]}" "${args[@]}" -f Dockerfile release

@@ -1,0 +1,6 @@
+# Only what the image needs, so that .env can never end up in it
+*
+!pyproject.toml
+!uv.lock
+!ruckus_one.py
+!LICENSE
