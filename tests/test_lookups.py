@@ -1,0 +1,280 @@
+"""Checks the added lookups against a simulated RUCKUS One. Needs no credentials or network.
+
+Run with: uv run python tests/test_lookups.py
+"""
+
+import asyncio
+import json
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx2
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ruckus_one as r  # noqa: E402
+
+os.environ |= {"R1_TENANT_ID": "t1", "R1_CLIENT_ID": "c", "R1_CLIENT_SECRET": "s"}
+NOW = datetime.now(timezone.utc)
+PHONE, MLD, TV, GONE = "AA:BB:CC:00:00:01", "AA:BB:CC:00:00:F1", "AA:BB:CC:00:00:02", "AABBCC000003"
+
+
+def client(mac, host, ap, rssi, **extra):
+    return {
+        "macAddress": mac, "hostname": host, "ipAddress": "10.0.0." + mac[-1], "band": "5 GHz",
+        "apInformation": {"name": ap, "serialNumber": "S1", "bssid": "11:22:33:44:55:66"},
+        "networkInformation": {"id": "n1", "ssid": "Home", "vlan": 20},
+        "signalStatus": {"rssi": rssi, "snr": 95 + rssi, "noiseFloor": -95, "health": "Good"},
+        "radioStatus": {"type": "11be", "channel": 36},
+        "trafficStatus": {"trafficToClient": 1000, "trafficFromClient": 500, "framesDropped": 0},
+        "venueInformation": {"id": "v1", "name": "House"}, **extra,
+    }
+
+
+def event(number, minutes_ago, name, text, mac=PHONE, severity="Info", kind="CLIENT", **extra):
+    return {
+        "id": f"e{number}", "name": name, "severity": severity, "entity_type": kind,
+        "event_datetime": (NOW - timedelta(minutes=minutes_ago)).isoformat(),
+        "message": json.dumps({"message_template": text, "data": {}}),
+        **({"clientMac": mac} if mac else {}), **extra,
+    }
+
+
+ROAM = "User @@clientName connected to another AP @@apName or RF band in @@networkName"
+EVENTS = [  # newest first, with the AP that RUCKUS One's second lookup gives
+    (event(9, 1, "ApDisconnected", "AP @@apName lost", None, "Major", "AP"), "Office"),
+    (event(8, 5, "UserUnBlockByBarringRule", "@@clientName is unblocked", TV), "Office"),
+    (event(7, 6, "UserAuthFailed", "@@clientName failed to sign in", TV), "Office"),
+    (event(6, 10, "UserConnectedToAnotherAP", ROAM, radio="6G"), "Office"),
+    (event(5, 20, "UserConnectedToAnotherAP", ROAM, radio="5G",
+           receivedSignalStrength="-80"), "Office"),
+    (event(4, 21, "UserConnectedToAnotherAP", ROAM, radio="5G"), "Kitchen"),
+    (event(3, 30, "MloUserConnectedToAnotherAP", ROAM, MLD, radio="5G"), "Office"),
+    (event(2, 30, "UserConnectedToAnotherAP", ROAM, radio="5G"), "Office"),
+    (event(1, 60, "UserConnected", "@@clientName connected to @@networkName", radio="5G"), "Den"),
+]
+
+
+class Tenant:
+    """Answers requests the way RUCKUS One does."""
+
+    def __init__(self):
+        self.seen, self.deny, self.only_v1, self.reads = [], "", False, 0
+        self.clients = [
+            client(PHONE, "iPhone", "Office", -60, mldMacAddress=MLD, wifiCallingEnabled=True,
+                   wifiCallingStatus={"carrierName": "Carrier", "qosPriority": "Voice"}),
+            client(TV, "tv-hostname", "Den", -50),
+        ]
+
+    def __call__(self, request):
+        path = request.url.path
+        body = json.loads(request.content) if request.content[:1] == b"{" else {}
+        if path.startswith("/oauth2/"):
+            return httpx2.Response(200, json={"access_token": "x", "expires_in": 3600})
+        self.seen.append((request.method, path))
+        if self.deny and re.search(self.deny, path):
+            return httpx2.Response(403, json={"message": "Forbidden"})
+        if self.only_v1 and request.method == "GET" and "v1.1" in request.headers["accept"]:
+            return httpx2.Response(406)
+        answer = self.answer(path, body, request)
+        if answer is None:
+            return httpx2.Response(404, json={"message": f"no {path}"})
+        return httpx2.Response(200, json=answer)
+
+    def answer(self, path, body, request):
+        def rows(data):
+            return {"data": data, "totalCount": len(data), "page": 1}
+
+        if path == "/clients/aliases/query":
+            page = int(request.url.params["page"])
+            assert request.headers["accept"] == "application/json"
+            pages = [[{"macAddress": PHONE.lower(), "alias": "Alex-Phone"}],
+                     [{"macAddress": GONE, "alias": "Old-Tablet"}]]
+            return {"content": pages[page], "last": page == 1}
+        if path == "/venues/aps/clients/query":
+            self.reads += 1
+            wanted = body.get("filters", {}).get("macAddress")
+            found = json.loads(json.dumps(
+                [c for c in self.clients if not wanted or c["macAddress"] in wanted]))
+            for c in found:
+                c["signalStatus"]["rssi"] -= self.reads
+                c["trafficStatus"]["trafficToClient"] += 100 * self.reads
+            return rows(found)
+        if path == "/events/query":
+            kinds = body["filters"]["entity_type"]
+            return rows([dict(e) for e, _ in EVENTS if e["entity_type"] in kinds])
+        if path == "/events/metas/query":
+            return rows([{"id": e["id"], "apName": ap, "networkName": "Home"}
+                         for e, ap in EVENTS if e["id"] in body["filters"]["id"]])
+        group = "/venues/v1/wifiNetworks/n1/apGroups/g1/settings"
+        return {
+            "/alarms/query": rows([{"id": "a1", "name": "ApDisconnected", "severity": "Major",
+                                    "entityType": "AP", "message": "AP lost"}]),
+            "/alarms/metas/query": rows([{"id": "a1", "apName": "Office"}]),
+            "/venues/query": rows([{"id": "v1", "name": "House"}]),
+            "/venues/aps/query": rows([{"serialNumber": "S1", "name": "Office", "venueId": "v1",
+                                        "apGroupId": "g1", "status": "2_00_Operational"}]),
+            "/venues/apGroups/query": rows([{"id": "g1", "name": "Upstairs", "venueId": "v1"},
+                                            {"id": "g9", "name": "Other", "venueId": "v9"}]),
+            "/wifiNetworks/query": rows([{"id": "n1", "name": "Home", "ssid": "Home", "vlan": 20,
+                                          "venueApGroups": [{"venueId": "v1",
+                                                             "isAllApGroups": False,
+                                                             "apGroupIds": ["g1"]}]}]),
+            "/wifiCallingServiceProfiles/query": rows([{
+                "id": "w1", "name": "Calls", "qosPriority": "WIFICALLING_PRI_VOICE",
+                "wifiNetworkIds": ["n1"], "epdgs": [{"domain": "epdg.example.com"}]}]),
+            "/wifiCallingServiceProfiles/w1": {"id": "w1", "serviceName": "Calls",
+                                               "qosPriority": "WIFICALLING_PRI_VOICE"},
+            "/wifiCallingServiceProfiles/predefinedEpdgs": [{"name": "Carrier"}],
+            "/venues/v1/wifiNetworks/n1/settings": {"isAllApGroups": False},
+            group: {"radioTypes": ["2.4-GHz", "5-GHz"], "vlanId": 20},
+            "/venues/v1/aps/S1/radioSettings": {"apRadioParams6G": {"useVenueSettings": True},
+                                                "sharedSecret": "leak"},
+            "/venues/v1/apGroups/g1/radioSettings": {"radioParams6G": {"method": "CHANNELFLY"}},
+            "/venues/v1/apRadioSettings": {"radioParams6G": {"channelBandwidth": "160MHz"}},
+            "/venues/v1/apLoadBalancingSettings": {"stickyClientSteeringEnabled": True},
+            "/venues/v1/apClientAdmissionControlSettings": {"enable24G": False},
+            "/venues/v1/aps/S1/stickyClientSteeringSettings": {"enabled": True},
+        }.get(path)
+
+
+def start():
+    tenant = Tenant()
+    r.r1.__init__()
+    r.r1.domain = "ruckus.cloud"
+    r.r1.http = httpx2.AsyncClient(transport=httpx2.MockTransport(tenant))
+    return tenant
+
+
+async def fails(call, text):
+    try:
+        await call
+    except r.ToolError as e:
+        assert text in str(e), e
+    else:
+        raise AssertionError(f"expected an error with {text!r}")
+
+
+async def test_aliases():
+    start()
+    out = await r.list_client_aliases()
+    assert [(i["alias"], i["connected"]) for i in out["items"]] == [
+        ("Alex-Phone", True), ("Old-Tablet", False)]
+    assert (await r.list_client_aliases(search="aa-bb-cc-00-00-03"))["matched"] == 1
+    assert (await r.list_clients(search="alex"))["items"][0]["hostname"] == "iPhone"
+    out = await r.list_events(search="alex-phone")
+    assert out["matched"] >= 5 and out["items"][0]["alias"] == "Alex-Phone"
+
+
+async def test_aliases_not_allowed():
+    start().deny = "aliases"
+    out = await r.list_clients()
+    assert out["matched"] == 2 and "HTTP 403" in out["alias_warning"]
+    assert "alias_warning" in await r.get_client_details("iPhone")
+    await fails(r.list_client_aliases(), "HTTP 403")
+
+
+async def test_finding_a_client():
+    start()
+    for name in ("Alex-Phone", "aabbcc000001", "AA-BB-CC-00-00-F1", "IPHONE", "10.0.0.1", "alex"):
+        out = await r.get_client_details(name)
+        assert out["connected"] and out["client"]["macAddress"] == PHONE, name
+    out = await r.get_client_details("old-tablet")
+    assert not out["connected"] and out["client"]["macAddress"] == "AA:BB:CC:00:00:03"
+    assert not (await r.get_client_details("AA:BB:CC:00:00:99"))["connected"]
+    await fails(r.get_client_details("t"), "clients match")
+    await fails(r.get_client_details("nobody"), "No connected client")
+    await fails(r.get_client_details(" "), "Give the client's")
+
+
+async def test_details():
+    start()
+    out = await r.get_client_details("Alex-Phone")
+    assert out["client"]["wifiCallingStatus"]["qosPriority"] == "Voice"
+    assert out["client"]["apInformation"]["bssid"] and out["client"]["radioStatus"]["channel"] == 36
+    assert out["events"]["problem_count"] == 0 and len(out["events"]["latest"]) == 5
+    out = await r.get_client_details("tv-hostname")
+    assert out["events"]["problem_count"] == 1  # being unblocked is not a problem
+
+
+async def test_roaming():
+    start()
+    out = await r.get_client_roaming("Alex-Phone")
+    assert [s["step"] for s in out["steps"]] == ["connect", "roam", "roam", "roam", "band change"]
+    assert (out["moves_between_aps"], out["band_changes"], out["steps_total"]) == (3, 1, 5)
+    assert out["bounce_count"] == 1 and out["bounces"][0]["between"] == ["Office", "Kitchen"]
+    assert out["bounces"][0]["back_after_seconds"] == 60 and out["weak_signal_steps"] == 1
+    assert out["minutes_on_each_ap"] == {"Den": 30.0, "Office": 29.0, "Kitchen": 1.0}
+    assert len((await r.get_client_roaming("Alex-Phone", limit=2))["steps"]) == 2
+    assert (await r.get_client_roaming("old-tablet"))["steps"] == []
+    await fails(r.get_client_roaming("Alex-Phone", hours=0), "hours must be")
+
+
+async def test_quality():
+    tenant, sleep = start(), asyncio.sleep
+    r.asyncio.sleep = lambda _: sleep(0)
+    try:
+        out = await r.check_client_quality("Alex-Phone", samples=3)
+        assert out["summary"]["rssi"] == {"lowest": -63, "highest": -61, "average": -62.0}
+        assert out["summary"]["trafficToClient_change"] == 200
+        assert out["summary"]["distinct_readings"] == 3
+        tenant.clients = tenant.clients[1:]
+        await fails(r.check_client_quality("Alex-Phone"), "not connected")
+        await fails(r.check_client_quality("tv-hostname", 12, 30), "at most 60")
+    finally:
+        r.asyncio.sleep = sleep
+
+
+async def test_network_settings():
+    tenant = start()
+    out = await r.list_wifi_calling_profiles()
+    assert out["items"][0]["wifiNetworks"] == ["Home"]
+    assert (await r.get_wifi_calling_profile("w1"))["serviceName"] == "Calls"
+    assert (await r.list_wifi_calling_carriers())["carriers"] == [{"name": "Carrier"}]
+    place = (await r.get_wifi_network_deployment("n1"))["venues"][0]
+    assert place["ap_groups"][0]["name"] == "Upstairs"
+    assert "6-GHz" not in place["ap_groups"][0]["settings"]["radioTypes"]
+    await fails(r.get_wifi_network_deployment("nope"), "No Wi-Fi network")
+    for tenant.only_v1 in (False, True):
+        out = await r.get_radio_settings(serial_number="S1")
+        assert out["venue_settings"]["radioParams6G"]["channelBandwidth"] == "160MHz"
+        assert out["ap_settings"]["sharedSecret"] == "(hidden)"
+        assert [g["name"] for g in out["ap_group_settings"]] == ["Upstairs"]
+    assert "ap_settings" not in await r.get_radio_settings(venue_id="v1")
+    out = await r.get_steering_settings(serial_number="S1")
+    assert out["ap_sticky_client_steering"] == {"enabled": True}
+    assert "HTTP 404" in out["ap_admission_control"]["error"]  # one failure leaves the rest
+    await fails(r.get_radio_settings(), "Give either")
+    await fails(r.get_steering_settings(venue_id="nope"), "No venue")
+
+
+async def test_problems():
+    start()
+    out = await r.get_network_problems()
+    assert out["active_alarm_count"] == 1 and out["problem_events"] == 2
+    assert out["by_type"] == {"ApDisconnected": 1, "UserAuthFailed": 1}
+    assert out["by_ap"] == {"Office": 2} and list(out["by_client"]) == [TV]
+
+
+async def test_only_reads():
+    """The added tools are marked read-only, and nothing they can send changes anything."""
+    tools = {t.name: t for t in await r.mcp.list_tools()}
+    added = ["list_client_aliases", "get_client_details", "check_client_quality",
+             "get_client_roaming", "list_wifi_calling_profiles", "get_wifi_calling_profile",
+             "list_wifi_calling_carriers", "get_wifi_network_deployment", "get_radio_settings",
+             "get_steering_settings", "get_network_problems"]
+    assert all(tools[name].annotations.read_only_hint for name in added)
+    assert all(m == "GET" or (m == "POST" and "query" in p.pattern) for m, p in r.READS)
+    start()
+    for path in ("/venues/v1/aps/S1/passwords", "/clients/aliases/AA:BB:CC:00:00:01"):
+        await fails(r.r1.read("GET", path), "not on this server's list")
+    await fails(r.get_wifi_calling_profile("w1/../../x"), "not on this server's list")
+
+
+if __name__ == "__main__":
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            asyncio.run(test())
+            print("ok", name)

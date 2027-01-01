@@ -18,7 +18,17 @@ This is an unofficial project. It is not affiliated with or supported by Ruckus 
 | `list_switch_firmware` | Each switch's firmware, the version RUCKUS recommends and planned upgrades |
 | `list_switch_backups` | The configuration backups RUCKUS One holds for a switch |
 | `list_clients` | Clients: `wireless` or `switch` |
+| `list_client_aliases` | Every saved client alias, whether or not the client is online |
+| `get_client_details` | One client by alias, MAC, hostname or IP: AP, BSSID, channel, signal, traffic, Wi-Fi Calling status and recent problems |
+| `check_client_quality` | Several readings of a client's signal and traffic over up to a minute |
+| `get_client_roaming` | A client's moves between APs and bands, time on each AP, and quick bounces |
 | `list_wifi_networks`, `get_wifi_network` | Wi-Fi networks and their settings |
+| `get_wifi_network_deployment` | The bands, VLAN and schedule of a Wi-Fi network in each venue and AP group |
+| `list_wifi_calling_profiles`, `get_wifi_calling_profile` | Wi-Fi Calling profiles with QoS priority, carrier gateways and networks |
+| `list_wifi_calling_carriers` | The carrier gateways RUCKUS has predefined |
+| `get_radio_settings` | Channel, width and power settings of an AP or venue |
+| `get_steering_settings` | Load balancing, sticky client steering and admission control of an AP or venue |
+| `get_network_problems` | Active alarms and recent problem events, counted by type, AP, network and client |
 | `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back |
 | `list_alarms` | Active or cleared alarms |
 | `ping_from_ap`, `traceroute_from_ap` | Tests run by an AP toward an address you give |
@@ -113,6 +123,9 @@ client's connects, disconnects and failed sign-ins with `list_events`, then the 
 alarms for the same time. `ping_from_ap` and `traceroute_from_ap` show what the AP itself can
 reach, such as its gateway or DNS server.
 
+`get_client_roaming` is built from events. RUCKUS One records a move to another AP and a move to
+another band as the same event, so the tool tells them apart by the AP's name.
+
 RUCKUS One's public API has no lookup for **AI incidents**, so this server can't list them. See
 them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 [webhook](https://docs.ruckus.cloud/webhooks/incidents).
@@ -139,6 +152,9 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   a switch and upgrading its firmware; and previews of switch port changes.
 - **Only against a simulated RUCKUS One:** making switch port changes, scheduling or cancelling an
   upgrade, failed client connections, and the other Wi-Fi network settings.
+- **Only against a simulated RUCKUS One, with `uv run python tests/test_lookups.py`:** the lookups
+  of aliases, single clients, quality, roaming, Wi-Fi Calling, deployments, radio and steering
+  settings, and network problems.
 - **Not tested:** the Europe and Asia regions.
 
 ## License

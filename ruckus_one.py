@@ -56,6 +56,16 @@ READS = [
     ("GET", re.compile(r"/switchFirmwares/versions/(default|release)")),
     ("POST", re.compile(r"/switchFirmwares/schedules(/switches)?/query")),
     ("GET", re.compile(rf"/venues/{ID}/switches/{ID}/configBackups")),
+    ("POST", re.compile(r"/clients/aliases/query\?page=\d+&size=\d+")),
+    ("POST", re.compile(r"/wifiCallingServiceProfiles/query")),
+    ("GET", re.compile(rf"/wifiCallingServiceProfiles/{ID}")),
+    ("POST", re.compile(r"/venues/apGroups/query")),
+    ("GET", re.compile(rf"/venues/{ID}/wifiNetworks/{ID}(/apGroups/{ID})?/settings")),
+    ("GET", re.compile(
+        rf"/venues/{ID}/(apRadio|apLoadBalancing|apClientAdmissionControl)Settings")),
+    ("GET", re.compile(rf"/venues/{ID}/apGroups/{ID}/radioSettings")),
+    ("GET", re.compile(
+        rf"/venues/{ID}/aps/{ID}/(radio|stickyClientSteering|clientAdmissionControl)Settings")),
 ]
 # Changes. The only things these can create are switch backups and firmware upgrades, and the
 # DELETE only cancels a planned upgrade:
@@ -111,6 +121,7 @@ CLIENT_SOURCES = {
         "hostname", "alias", "macAddress", "ipAddress", "ipv6Address", "username", "osType",
         "deviceType", "modelName", "band", "networkInformation", "apInformation",
         "venueInformation", "radioStatus", "signalStatus", "trafficStatus", "connectedTime",
+        "wifiCallingEnabled", "wifiCallingStatus", "mldMacAddress", "lastUpdatedTime",
     ]),
     "switch": ("/venues/switches/clients/query", [
         "clientName", "dhcpClientHostName", "clientDesc", "clientMac", "clientIpv4Addr",
@@ -243,7 +254,7 @@ class RuckusOne:
             return token
 
     async def request(
-        self, allowed: list, method: str, path: str, body: Any = None
+        self, allowed: list, method: str, path: str, body: Any = None, media: str | None = None
     ) -> httpx2.Response:
         if not any(method == m and p.fullmatch(path) for m, p in allowed):
             raise ToolError(f"{method} {path} is not on this server's list of allowed requests.")
@@ -255,7 +266,7 @@ class RuckusOne:
             # Without switchIds, RUCKUS One would upgrade every switch in the venue
             raise ToolError("A firmware request must name exactly one switch.")
         firmware = "/switchFirmwares/" in path and method != "DELETE"
-        media = V1_1 if firmware else V1
+        media = media or (V1_1 if firmware else V1)
         token = await self.sign_in(None)
         response = await self.send(method, path, **self.options(token, body, media))
         if response.status_code == 401:
@@ -270,11 +281,13 @@ class RuckusOne:
             return {"headers": headers}
         return {"headers": headers | {"Content-Type": media}, "json": body}
 
-    async def read(self, method: str, path: str, body: Any = None) -> Any:
+    async def read(
+        self, method: str, path: str, body: Any = None, media: str | None = None
+    ) -> Any:
         # The events service answers 500 now and then when it is busy
         retry = {429, 500} if path.startswith(("/events/", "/alarms/")) else {429}
         for wait in (1, 2, 4, None):
-            response = await self.request(READS, method, path, body)
+            response = await self.request(READS, method, path, body, media)
             if response.status_code not in retry or wait is None:
                 break
             await asyncio.sleep(wait)
@@ -792,6 +805,53 @@ async def get_switch_port(switch_id: str, port: str) -> dict[str, Any]:
     return tidy(await find_port(await find_switch(switch_id), port.strip()))
 
 
+def mac_key(value: Any) -> str:
+    """Write a MAC address the same way whatever its separators and case, or return ""."""
+    digits = re.sub(r"[:.\-]", "", str(value or "").strip()).lower()
+    return digits if re.fullmatch(r"[0-9a-f]{12}", digits) else ""
+
+
+async def read_aliases() -> dict[str, str]:
+    """Every saved client alias by MAC address, including clients that are offline."""
+    aliases: dict[str, str] = {}
+    previous = None
+    for page in range(MAX_PAGES):  # unlike the other searches, this one counts from 0
+        data = await r1.read(
+            "POST", f"/clients/aliases/query?page={page}&size=100", {}, "application/json"
+        )
+        rows = data.get("content") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise ToolError("RUCKUS One's list of aliases was not in the expected format.")
+        if not rows or rows == previous:
+            break
+        for row in rows:
+            if mac_key(row.get("macAddress")) and row.get("alias"):
+                aliases[mac_key(row["macAddress"])] = str(row["alias"])
+        if data.get("last") is True:
+            break
+        previous = rows
+    return aliases
+
+
+async def add_aliases(
+    rows: list[dict[str, Any]], aliases: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Add saved aliases to clients, events or alarms. Returns a warning if they can't be read."""
+    keys = ("macAddress", "clientMac", "mldMacAddress")
+    if aliases is None:
+        if not any(mac_key(r.get(k)) for r in rows for k in keys):
+            return {}
+        try:
+            aliases = await read_aliases()
+        except ToolError as e:
+            return {"alias_warning": f"Saved aliases could not be read. {e}"}
+    for row in rows:
+        found = next((a for k in keys if (a := aliases.get(mac_key(row.get(k))))), None)
+        if found:
+            row["alias"] = found
+    return {}
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def list_clients(
     connection: Literal["wireless", "switch"] = "wireless",
@@ -802,13 +862,16 @@ async def list_clients(
 
     Args:
         connection: "wireless" for Wi-Fi clients, "switch" for devices on ICX switch ports
-        search: Text to find in any returned field, such as a hostname, MAC, IP, SSID, AP
-            name or switch name
+        search: Text to find in any returned field, such as an alias, hostname, MAC, IP, SSID,
+            AP name or switch name
         limit: Most clients to return; "matched" always gives the full number
     """
     path, fields = CLIENT_SOURCES[connection]
     rows, complete = await r1.query(path, fields)
-    return result(rows, complete, [r for r in rows if matches(r, search)], fields, limit)
+    note = await add_aliases(rows)
+    matched = [r for r in rows if matches(r, search)]
+    fields = fields if "alias" in fields else ["alias", *fields]
+    return {**note, **result(rows, complete, matched, fields, limit)}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -877,6 +940,16 @@ async def with_names(
     return rows
 
 
+def last_hours(hours: float) -> dict[str, str]:
+    if not 0 < hours <= 2160:
+        raise ToolError("hours must be more than 0 and at most 2160 (90 days).")
+    now = datetime.now(timezone.utc)
+    return {
+        "fromTime": (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "toTime": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def list_events(
     source: Source = "all",
@@ -895,18 +968,12 @@ async def list_events(
             "ap" for reboots, disconnects and channel changes, "switch" for ports and status,
             "network" for changes to Wi-Fi networks. "all" is these four.
         hours: How far back to look, up to 2160 (90 days)
-        search: Text to find in any returned field, such as a client MAC, hostname, AP name,
-            SSID or venue
+        search: Text to find in any returned field, such as a client alias, MAC, hostname, AP
+            name, SSID or venue
         severity: Only these severities. Many client failures are only Info.
         limit: Most events to return; "matched" always gives the full number
     """
-    if not 0 < hours <= 2160:
-        raise ToolError("hours must be more than 0 and at most 2160 (90 days).")
-    now = datetime.now(timezone.utc)
-    period = {
-        "fromTime": (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "toTime": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
+    period = last_hours(hours)
     sources = ["CLIENT", "AP", "SWITCH", "NETWORK"] if source == "all" else [source.upper()]
     filters: dict[str, Any] = {"entity_type": sources, **period}
     if severity:
@@ -914,6 +981,7 @@ async def list_events(
     rows, complete = await r1.query("/events/query", EVENT_FIELDS, filters)
     shown = max(1, limit)
     named = await with_names("/events/metas/query", rows if search else rows[:shown], period)
+    note = await add_aliases(named)
     matched = [r for r in named if matches(r, same_text(search))] if search else rows
     for row in matched[:shown]:
         try:
@@ -921,10 +989,10 @@ async def list_events(
             row["time"] = when.isoformat(timespec="seconds")
         except (KeyError, ValueError):
             row["time"] = row.get("event_datetime")
-    fields = ["time", "message", "name", "severity", "entity_type", *EVENT_FIELDS[7:],
+    fields = ["time", "message", "name", "severity", "entity_type", "alias", *EVENT_FIELDS[7:],
               *RELATED_NAMES]
     fields.remove("venueId")
-    return {"since": period["fromTime"], "event_counts": count_by(matched, "name"),
+    return {**note, "since": period["fromTime"], "event_counts": count_by(matched, "name"),
             **result(rows, complete, matched, fields, shown)}
 
 
@@ -951,10 +1019,11 @@ async def list_alarms(
         rows = [r for r in rows if str(r.get("entityType") or "").upper() == source.upper()]
     shown = max(1, limit)
     named = await with_names("/alarms/metas/query", rows if search else rows[:shown], kind)
+    note = await add_aliases(named)
     matched = [r for r in named if matches(r, same_text(search))] if search else rows
     fields = ["startTime", "clearTime", "clearedBy", "message", "name", "severity",
-              "entityType", *ALARM_FIELDS[7:-1], *RELATED_NAMES]
-    return {"severity_counts": count_by(matched, "severity"),
+              "entityType", "alias", *ALARM_FIELDS[7:-1], *RELATED_NAMES]
+    return {**note, "severity_counts": count_by(matched, "severity"),
             **result(rows, complete, matched, fields, shown)}
 
 
@@ -1495,6 +1564,580 @@ async def cancel_switch_upgrade(switch_id: str, confirm: bool = False) -> dict[s
         return {"result": "RUCKUS One still shows a planned upgrade. Check "
                           "list_switch_firmware.", **out}
     return {"result": "Cancelled.", **out}
+
+
+# Lookups of single clients, Wi-Fi Calling, deployments, radios and problems. All read-only.
+BOUNCE = 300  # seconds: going back to the previous AP this soon counts as bouncing
+WEAK = -75  # dBm
+PROBLEM_LEVELS = {"critical", "major", "minor", "warning"}
+# Most failed sign-ins and connections are only Info, so they are recognized by their wording
+PROBLEM = re.compile(r"fail|unable|not ?permitted|block|denied|reject|spoof", re.I)
+
+
+def event_text(row: dict[str, Any]) -> str:
+    """The name and wording of an event, without the names of devices filled in."""
+    try:
+        wording = json.loads(row.get("raw_message") or row.get("message"))["message_template"]
+    except (TypeError, ValueError, KeyError):
+        wording = ""
+    return f"{row.get('name') or ''} {wording}"
+
+
+def is_problem(row: dict[str, Any]) -> bool:
+    text = event_text(row)
+    if re.search("unblock", text, re.I):
+        return False
+    return str(row.get("severity")).lower() in PROBLEM_LEVELS or bool(PROBLEM.search(text))
+
+
+def client_step(row: dict[str, Any]) -> str | None:
+    """Tell whether an event is a client roaming, disconnecting or connecting."""
+    text = event_text(row)
+    if re.search(r"connected ?to ?another ?ap", text, re.I):
+        return "roam"
+    if is_problem(row):
+        return None
+    if re.search(r"disconnected|disassoc|user ?left|logged ?out", text, re.I):
+        return "disconnect"
+    return "connect" if re.search(r"user ?connected|re-?joined", text, re.I) else None
+
+
+def event_time(row: dict[str, Any]) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(row.get("event_datetime")))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def local_time(when: datetime | None) -> str | None:
+    return when.astimezone().isoformat(timespec="seconds") if when else None
+
+
+async def find_client(device: str) -> dict[str, Any]:
+    """Find one client by alias, MAC address, hostname or IP address, connected or not."""
+    path, fields = CLIENT_SOURCES["wireless"]
+    rows, _ = await r1.query(path, fields)
+    try:
+        aliases, note = await read_aliases(), {}
+    except ToolError as e:
+        aliases, note = {}, {"alias_warning": f"Saved aliases could not be read. {e}"}
+    await add_aliases(rows, aliases)
+    connected = {mac_key(r.get(k)) for r in rows for k in ("macAddress", "mldMacAddress")}
+    # Clients that are offline are known only by their alias
+    known = rows + [
+        {"macAddress": ":".join(re.findall("..", mac)).upper(), "alias": alias, "offline": True}
+        for mac, alias in aliases.items() if mac not in connected
+    ]
+    text, mac = device.strip().casefold(), mac_key(device)
+    if not text:
+        raise ToolError("Give the client's alias, MAC address, hostname or IP address.")
+    if mac:
+        found = [r for r in known if mac in (mac_key(r.get("macAddress")),
+                                             mac_key(r.get("mldMacAddress")))]
+        found = found or [{"macAddress": same_text(device).upper(), "offline": True}]
+    else:
+        found = [r for r in known if text in (
+            str(r.get(k) or "").casefold() for k in ("alias", "hostname", "ipAddress"))]
+        found = found or [r for r in known if any(
+            text in str(r.get(k) or "").casefold() for k in ("alias", "hostname"))]
+    if not found:
+        raise ToolError(
+            f"No connected client or saved alias matches {device!r}. For a client that is offline "
+            "and has no alias, give its MAC address, which list_events can show."
+        )
+    if len(found) > 1:
+        names = ", ".join(
+            f"{r.get('alias') or r.get('hostname') or 'no name'} ({r.get('macAddress')})"
+            for r in found[:10]
+        )
+        raise ToolError(f"{len(found)} clients match {device!r}. Give one MAC address: {names}")
+    return {"client": found[0], "connected": not found[0].pop("offline", False), "note": note}
+
+
+async def client_events(
+    client: dict[str, Any], hours: float
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """One client's events, oldest first, and the period that was searched."""
+    period = last_hours(hours)
+    rows, complete = await r1.query(
+        "/events/query", EVENT_FIELDS, {"entity_type": ["CLIENT"], **period}
+    )
+    # A Wi-Fi 7 client can appear under its link address or its MLD address
+    macs = {mac_key(client.get(k)) for k in ("macAddress", "mldMacAddress")} - {""}
+    mine = [
+        r for r in rows
+        if macs & {mac_key(r.get("clientMac")), mac_key(r.get("macAddress"))}
+        or any(":".join(re.findall("..", m)) in str(r.get("message")).lower() for m in macs)
+    ]
+    for row in mine:
+        row["raw_message"] = row.get("message")
+    await with_names("/events/metas/query", mine, period)
+    mine.sort(key=lambda r: event_time(r) or datetime.min.replace(tzinfo=timezone.utc))
+    about: dict[str, Any] = {"since": period["fromTime"]}
+    if not complete:
+        about["warning"] = (
+            f"Only {len(rows)} client events were read, so some of this client's may be missing. "
+            "Use a shorter period."
+        )
+    return mine, about
+
+
+def event_brief(row: dict[str, Any]) -> dict[str, Any]:
+    return tidy({**row, "time": local_time(event_time(row))}, [
+        "time", "message", "name", "severity", "reason", "alias", "hostname", "clientMac",
+        "apName", "ssid", "networkName", "radio", "receivedSignalStrength",
+    ])
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_client_aliases(search: str | None = None, limit: int = 200) -> dict[str, Any]:
+    """List every saved client alias with its MAC address, whether or not the client is online.
+
+    Args:
+        search: Text to find in the alias, or a MAC address
+        limit: Most aliases to return; "matched" always gives the full number
+    """
+    aliases = await read_aliases()
+    online, _ = await r1.query(
+        CLIENT_SOURCES["wireless"][0], ["macAddress", "mldMacAddress", "apInformation"]
+    )
+    ap_of = {
+        mac_key(r.get(k)): (r.get("apInformation") or {}).get("name") or "unknown AP"
+        for r in online for k in ("macAddress", "mldMacAddress")
+    }
+    rows = [
+        {"alias": alias, "macAddress": ":".join(re.findall("..", mac)).upper(),
+         "connected": mac in ap_of, "apName": ap_of.get(mac)}
+        for mac, alias in sorted(aliases.items(), key=lambda a: a[1].casefold())
+    ]
+    matched = [
+        r for r in rows
+        if not search or search.strip().casefold() in r["alias"].casefold()
+        or (same_text(search) or "").casefold() in r["macAddress"].casefold()
+    ]
+    return result(rows, True, matched, ["alias", "macAddress", "connected", "apName"], limit)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_client_details(device: str, hours: float = 24) -> dict[str, Any]:
+    """Get one Wi-Fi client's connection, signal, traffic, Wi-Fi Calling status and recent problems.
+
+    Includes the AP, BSSID, SSID, VLAN, band, channel, RSSI, SNR and noise floor. These are the
+    latest values RUCKUS One has; use check_client_quality to see whether they are steady, and
+    get_client_roaming for moves between APs.
+
+    Args:
+        device: The client's alias, MAC address, hostname or IP address
+        hours: How far back to look for events, up to 2160 (90 days)
+    """
+    found = await find_client(device)
+    client = found["client"]
+    events, about = await client_events(client, hours)
+    await add_aliases(events, {mac_key(client.get("macAddress")): client.get("alias") or ""})
+    problems = [e for e in events if is_problem(e)]
+    return {
+        **found["note"],
+        "connected": found["connected"],
+        "client": tidy(client, CLIENT_SOURCES["wireless"][1]),
+        "events": {
+            **about,
+            "counts": count_by(events, "name"),
+            "problem_count": len(problems),
+            "latest_problems": [event_brief(e) for e in problems[:-11:-1]],
+            "latest": [event_brief(e) for e in events[:-6:-1]],
+        },
+    }
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def check_client_quality(
+    device: str, samples: int = 6, interval_seconds: int = 10
+) -> dict[str, Any]:
+    """Read one connected client's signal and traffic several times, such as during a test call.
+
+    It takes samples x interval_seconds to answer, at most 60 seconds. RUCKUS One decides how often
+    it refreshes its values, so "distinct_readings" says how many of the samples were new.
+
+    Args:
+        device: The client's alias, MAC address, hostname or IP address
+        samples: How many readings to take, 2 to 12
+        interval_seconds: Time between readings, 5 to 30
+    """
+    if not 2 <= samples <= 12 or not 5 <= interval_seconds <= 30:
+        raise ToolError("samples must be 2 to 12 and interval_seconds 5 to 30.")
+    if samples * interval_seconds > 60:
+        raise ToolError("samples x interval_seconds must be at most 60.")
+    found = await find_client(device)
+    client = found["client"]
+    if not found["connected"]:
+        raise ToolError(f"{client.get('alias') or client['macAddress']} is not connected.")
+    path, fields = CLIENT_SOURCES["wireless"]
+    mac = client["macAddress"]
+    readings: list[dict[str, Any]] = []
+    for number in range(samples):
+        row: dict[str, Any] | None = client
+        if number:
+            await asyncio.sleep(interval_seconds)
+            rows, _ = await r1.query(path, fields, {"macAddress": [mac]})
+            if not any(r.get("macAddress") == mac for r in rows):
+                rows, _ = await r1.query(path, fields)  # make sure it is really gone
+            row = next((r for r in rows if r.get("macAddress") == mac), None)
+        at = datetime.now().astimezone().isoformat(timespec="seconds")
+        if row is None:
+            readings.append({"time": at, "connected": False})
+            continue
+        readings.append({
+            "time": at, "connected": True,
+            "refreshed": row.get("lastUpdatedTime"), "band": row.get("band"),
+            "ap": (row.get("apInformation") or {}).get("name"),
+            "channel": (row.get("radioStatus") or {}).get("channel"),
+            **{k: (row.get("signalStatus") or {}).get(k)
+               for k in ("rssi", "snr", "noiseFloor", "health")},
+            **{k: (row.get("trafficStatus") or {}).get(k)
+               for k in ("trafficToClient", "trafficFromClient", "framesDropped")},
+            "wifiCalling": without_nulls(row.get("wifiCallingStatus") or {}) or None,
+        })
+    good = [r for r in readings if r["connected"]]
+    summary: dict[str, Any] = {"connected_samples": f"{len(good)} of {samples}"}
+    for key in ("rssi", "snr", "noiseFloor"):
+        values = [r[key] for r in good if isinstance(r[key], (int, float))]
+        if values:
+            summary[key] = {"lowest": min(values), "highest": max(values),
+                            "average": round(sum(values) / len(values), 1)}
+    for key in ("trafficToClient", "trafficFromClient", "framesDropped"):
+        first, last = good[0][key], good[-1][key]
+        if isinstance(first, int) and isinstance(last, int) and last >= first:
+            summary[f"{key}_change"] = last - first
+    for key in ("ap", "band", "channel", "health"):
+        summary[f"{key}_seen"] = list(dict.fromkeys(r[key] for r in good if r[key] is not None))
+    summary["distinct_readings"] = len({
+        json.dumps({k: v for k, v in r.items() if k != "time"}, sort_keys=True, default=str)
+        for r in good
+    })
+    return {**found["note"], "client": client.get("alias") or client.get("hostname") or mac,
+            "macAddress": mac, "summary": summary,
+            "readings": [without_nulls(r) for r in readings]}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_client_roaming(device: str, hours: float = 24, limit: int = 50) -> dict[str, Any]:
+    """Show how one Wi-Fi client moved between APs and bands, with the time spent on each AP.
+
+    Built from RUCKUS One's connect, roam and disconnect events. It records a move to another AP
+    and a move to another band as the same event, so moves are told apart by the AP's name.
+    "bounces" are quick returns to the AP the client had just left. Times on an AP are estimates:
+    a client can leave without an event.
+
+    Args:
+        device: The client's alias, MAC address, hostname or IP address
+        hours: How far back to look, up to 2160 (90 days)
+        limit: Most steps to return, newest kept; the totals cover the whole period
+    """
+    found = await find_client(device)
+    client = found["client"]
+    events, about = await client_events(client, hours)
+    steps: list[dict[str, Any]] = []
+    for event in events:
+        kind, when = client_step(event), event_time(event)
+        if not kind or not when:
+            continue
+        ap = event.get("apName") or event.get("apMac")
+        step = {"when": when, "step": kind, "ap": ap, "radio": event.get("radio"),
+                "ssid": event.get("ssid") or event.get("networkName"),
+                "signal": event.get("receivedSignalStrength"), "reason": event.get("reason")}
+        last = steps[-1] if steps else None
+        # Wi-Fi 7 clients can get the same event twice, once for each kind of address
+        if last and all(last[k] == step[k] for k in ("step", "ap", "radio")) and (
+            when - last["when"]
+        ).total_seconds() <= 2:
+            continue
+        steps.append(step)
+    current_ap: str | None = None
+    visits: list[dict[str, Any]] = []
+    time_on: dict[str, float] = {}
+    counts = {"moves_between_aps": 0, "band_changes": 0, "unclear_moves": 0, "disconnects": 0}
+    for i, step in enumerate(steps):
+        if step["step"] == "disconnect":
+            counts["disconnects"] += 1
+            continue
+        if step["step"] == "roam":
+            if not step["ap"] or not current_ap:
+                kind = "unclear_moves"
+            elif step["ap"] == current_ap:
+                kind, step["step"] = "band_changes", "band change"
+            else:
+                kind, step["from_ap"] = "moves_between_aps", current_ap
+            counts[kind] += 1
+        if step["ap"]:
+            if step["ap"] != current_ap:
+                visits.append({"ap": step["ap"], "when": step["when"]})
+            current_ap = step["ap"]
+        end = steps[i + 1]["when"] if i + 1 < len(steps) else None
+        if end is None and found["connected"]:
+            end = datetime.now(timezone.utc)
+        if end and step["ap"]:
+            step["minutes"] = round((end - step["when"]).total_seconds() / 60, 1)
+            time_on[step["ap"]] = time_on.get(step["ap"], 0) + step["minutes"]
+    bounces = [
+        {"time": local_time(c["when"]), "between": [a["ap"], b["ap"]],
+         "back_after_seconds": round((c["when"] - b["when"]).total_seconds())}
+        for a, b, c in zip(visits, visits[1:], visits[2:], strict=False)
+        if a["ap"] == c["ap"] and (c["when"] - b["when"]).total_seconds() <= BOUNCE
+    ]
+
+    def weak(value: Any) -> bool:
+        try:
+            return -120 < float(value) <= WEAK
+        except (TypeError, ValueError):
+            return False
+
+    shown = [
+        tidy({**s, "time": local_time(s["when"])},
+             ["time", "step", "from_ap", "ap", "radio", "ssid", "signal", "minutes", "reason"])
+        for s in steps[-max(1, limit):]
+    ]
+    out = {
+        **found["note"], **about,
+        "client": client.get("alias") or client.get("hostname") or client["macAddress"],
+        "macAddress": client["macAddress"],
+        "connected": found["connected"],
+        **counts,
+        "bounces": bounces[-20:], "bounce_count": len(bounces),
+        "weak_signal_steps": sum(weak(s["signal"]) for s in steps),
+        "minutes_on_each_ap": {k: round(v, 1) for k, v in
+                               sorted(time_on.items(), key=lambda t: -t[1])},
+        "steps_total": len(steps), "steps": shown,
+    }
+    if found["connected"]:
+        out["now"] = tidy(client, ["apInformation", "band", "radioStatus", "signalStatus"])
+    return out
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_wifi_calling_profiles() -> dict[str, Any]:
+    """List Wi-Fi Calling profiles with their QoS priority, carriers and Wi-Fi networks.
+
+    A profile does nothing until a Wi-Fi network uses it. To see whether a phone's calls are
+    recognized, look at wifiCallingStatus in get_client_details during a call.
+    """
+    fields = ["id", "name", "qosPriority", "wifiNetworkIds", "epdgs"]
+    rows, complete = await r1.query("/wifiCallingServiceProfiles/query", fields)
+    networks, _ = await r1.query("/wifiNetworks/query", ["id", "name"]) if rows else ([], True)
+    names = {str(n.get("id")): n.get("name") for n in networks}
+    for row in rows:
+        row["wifiNetworks"] = [names.get(str(i), i) for i in row.get("wifiNetworkIds") or []]
+    return result(rows, complete, rows, ["name", "id", "qosPriority", "wifiNetworks", "epdgs"],
+                  len(rows))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_wifi_calling_profile(profile_id: str) -> dict[str, Any]:
+    """Get all settings of one Wi-Fi Calling profile, including its carrier gateways (ePDGs).
+
+    Args:
+        profile_id: id in list_wifi_calling_profiles
+    """
+    path = f"/wifiCallingServiceProfiles/{profile_id.strip()}"
+    return hide_secrets(without_nulls(await r1.read("GET", path)))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_wifi_calling_carriers() -> dict[str, Any]:
+    """List the carrier gateways (ePDGs) that RUCKUS One has predefined for Wi-Fi Calling."""
+    data = await r1.read("GET", "/wifiCallingServiceProfiles/predefinedEpdgs")
+    return {"carriers": hide_secrets(without_nulls(data))}
+
+
+async def settings(path: str) -> Any:
+    """Read one group of settings. If it can't be read, say why instead of failing."""
+    try:
+        try:
+            data = await r1.read("GET", path, media=V1_1)
+        except ToolError as e:  # some settings exist only in the older version
+            if not re.search(r"HTTP (400|406|415)\b", str(e)):
+                raise
+            data = await r1.read("GET", path)
+    except ToolError as e:
+        return {"error": str(e)}
+    return hide_secrets(without_nulls(data or {}))
+
+
+async def ap_group_names(venue_id: str) -> dict[str, str]:
+    rows, _ = await r1.query("/venues/apGroups/query", ["id", "name", "isDefault", "venueId"])
+    return {
+        str(r.get("id")): str(r.get("name") or ("Default" if r.get("isDefault") else r.get("id")))
+        for r in rows if str(r.get("venueId")) == venue_id
+    }
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_wifi_network_deployment(network_id: str) -> dict[str, Any]:
+    """Show where a Wi-Fi network is active: its bands, VLAN and schedule by venue and AP group.
+
+    get_wifi_network has the network's own settings. A band missing here is not broadcast, even if
+    the network itself allows it.
+
+    Args:
+        network_id: id in list_wifi_networks
+    """
+    wanted = network_id.strip()
+    rows, _ = await r1.query(
+        "/wifiNetworks/query", ["id", "name", "ssid", "vlan", "venueApGroups"]
+    )
+    network = next((r for r in rows if r.get("id") == wanted), None)
+    if network is None:
+        raise ToolError(f"No Wi-Fi network has ID {wanted}. Use id from list_wifi_networks.")
+    names = await venue_names()
+    venues = []
+    for place in network.get("venueApGroups") or []:
+        venue = str(place.get("venueId"))
+        base = f"/venues/{venue}/wifiNetworks/{wanted}"
+        entry: dict[str, Any] = {"venueName": names.get(venue), "venueId": venue,
+                                 "settings": await settings(f"{base}/settings")}
+        everywhere = entry["settings"].get("isAllApGroups", place.get("isAllApGroups"))
+        entry["all_ap_groups"] = everywhere
+        if not everywhere:
+            groups = await ap_group_names(venue)
+            entry["ap_groups"] = [
+                {"name": groups.get(str(g)), "id": g,
+                 "settings": await settings(f"{base}/apGroups/{g}/settings")}
+                for g in place.get("apGroupIds") or []
+            ]
+        venues.append(without_nulls(entry))
+    return {"name": network.get("name"), "ssid": network.get("ssid"),
+            "network_vlan": network.get("vlan"), "active_in_venues": len(venues),
+            "venues": venues}
+
+
+async def ap_or_venue(
+    serial_number: str | None, venue_id: str | None
+) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+    """Check which AP or venue was asked for. Returns the AP if any, the venue ID and labels."""
+    if bool(serial_number) == bool(venue_id):
+        raise ToolError("Give either serial_number or venue_id.")
+    if serial_number:
+        ap = await find_ap(serial_number)
+        return ap, str(ap.get("venueId")), {
+            "ap": ap.get("name"), "serialNumber": ap.get("serialNumber"),
+            "venueName": ap.get("venueName"),
+        }
+    venue = str(venue_id).strip()
+    names = await venue_names()
+    if venue not in names:
+        raise ToolError(f"No venue has ID {venue}. Use id from list_venues.")
+    return None, venue, {"venueName": names[venue], "venueId": venue}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_radio_settings(
+    serial_number: str | None = None, venue_id: str | None = None
+) -> dict[str, Any]:
+    """Get channel, channel width and transmit power settings of an AP or a venue.
+
+    For an AP, this returns its own settings, including the channel and power in use, and those of
+    its AP group and venue. Where the AP's settings say useVenueSettings is true, the AP inherits
+    its configuration. For a venue, it returns the venue's settings and those of its AP groups.
+
+    Args:
+        serial_number: serialNumber in list_aps. Give this or venue_id.
+        venue_id: id in list_venues. Give this or serial_number.
+    """
+    ap, venue, out = await ap_or_venue(serial_number, venue_id)
+    groups = await ap_group_names(venue)
+    if ap:
+        out["radios_in_use"] = without_nulls(ap.get("radioStatuses"))
+        out["ap_settings"] = await settings(
+            f"/venues/{venue}/aps/{ap['serialNumber']}/radioSettings")
+        group = str(ap.get("apGroupId") or "")
+        groups = {group: groups.get(group, group)} if group else {}
+    out["ap_group_settings"] = [
+        {"name": name, "id": group,
+         "settings": await settings(f"/venues/{venue}/apGroups/{group}/radioSettings")}
+        for group, name in groups.items()
+    ]
+    out["venue_settings"] = await settings(f"/venues/{venue}/apRadioSettings")
+    return without_nulls(out)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_steering_settings(
+    serial_number: str | None = None, venue_id: str | None = None
+) -> dict[str, Any]:
+    """Get the settings that decide which AP and band clients are pushed toward.
+
+    Covers load balancing, band balancing, sticky client steering, which nudges a client with a
+    weak signal to a better AP, and client admission control, which turns clients away from a busy
+    radio. For an AP it returns both the AP's settings and its venue's.
+
+    Args:
+        serial_number: serialNumber in list_aps. Give this or venue_id.
+        venue_id: id in list_venues. Give this or serial_number.
+    """
+    ap, venue, out = await ap_or_venue(serial_number, venue_id)
+    if ap:
+        base = f"/venues/{venue}/aps/{ap['serialNumber']}"
+        out["ap_sticky_client_steering"] = await settings(f"{base}/stickyClientSteeringSettings")
+        out["ap_admission_control"] = await settings(f"{base}/clientAdmissionControlSettings")
+    out["venue_load_balancing_and_steering"] = await settings(
+        f"/venues/{venue}/apLoadBalancingSettings")
+    out["venue_admission_control"] = await settings(
+        f"/venues/{venue}/apClientAdmissionControlSettings")
+    return without_nulls(out)
+
+
+def top(rows: list[dict[str, Any]], *keys: str) -> dict[str, int]:
+    """Count rows by the first of these fields that each one has, most frequent first."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        value = next((str(row[k]) for k in keys if row.get(k)), None)
+        if value:
+            counts[value] = counts.get(value, 0) + 1
+    return dict(sorted(counts.items(), key=lambda c: -c[1])[:10])
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_network_problems(hours: float = 24) -> dict[str, Any]:
+    """Summarize active alarms and recent problem events by type, AP, Wi-Fi network and client.
+
+    A starting point for "is anything wrong with the Wi-Fi?". It counts failed connections and
+    sign-ins, and events of severity Warning or above. These are not RUCKUS's AI incidents, which
+    its API does not offer, so there is no root cause analysis.
+
+    Args:
+        hours: How far back to look for events, up to 2160 (90 days)
+    """
+    period = last_hours(hours)
+    alarms = await list_alarms(limit=20)
+    rows, complete = await r1.query(
+        "/events/query", EVENT_FIELDS,
+        {"entity_type": ["CLIENT", "AP", "SWITCH", "NETWORK"], **period},
+    )
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    problems = sorted((r for r in rows if is_problem(r)),
+                      key=lambda r: event_time(r) or oldest, reverse=True)
+    counted = problems[:1000]
+    for row in counted:
+        row["raw_message"] = row.get("message")
+    await with_names("/events/metas/query", counted, period)
+    note = await add_aliases(counted)
+    out: dict[str, Any] = {**note, "since": period["fromTime"]}
+    if not complete:
+        out["warning"] = f"Only {len(rows)} events were read; use a shorter period for all."
+    clients = [r for r in counted if str(r.get("entity_type")).upper() == "CLIENT"]
+    return {
+        **out,
+        "active_alarm_count": alarms["matched"],
+        "active_alarms": alarms["items"],
+        "events_read": len(rows),
+        "problem_events": len(problems),
+        "problems_counted_below": len(counted),
+        "by_type": top(counted, "name"),
+        "by_ap": top(counted, "apName", "apMac"),
+        "by_wifi_network": top(counted, "networkName", "ssid"),
+        "by_client": top(clients, "alias", "hostname", "clientMac"),
+        "latest": [event_brief(r) for r in counted[:10]],
+    }
 
 
 if __name__ == "__main__":
