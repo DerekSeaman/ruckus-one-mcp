@@ -1,5 +1,7 @@
 # RUCKUS One MCP server
 
+[![Checks](https://github.com/DerekSeaman/ruckus-one-mcp/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/DerekSeaman/ruckus-one-mcp/actions/workflows/checks.yml)
+
 An [MCP](https://modelcontextprotocol.io) server for RUCKUS One, Ruckus's cloud network
 management. It lets Claude and other MCP clients look up venues, APs, switches, clients and
 Wi-Fi networks, reboot APs, upgrade switch firmware, and change Wi-Fi network and switch port
@@ -243,9 +245,22 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   readings, client quality, roaming, Wi-Fi Calling profiles, network deployment, radio and steering
   settings, the problem summary, and event searches over 14 days.
 - **Added in this fork, only against a simulated RUCKUS One:** the list of predefined Wi-Fi Calling
-  carriers, and what happens when an event search gets a late answer or none. Run these checks
-  with `uv run python tests/test_lookups.py`.
+  carriers, and what happens when an event search gets a late answer or none.
 - **Not tested:** the Europe and Asia regions.
+
+## Working on this project
+
+The tests use a simulated RUCKUS One, so they need no credentials and change nothing:
+
+```bash
+uv run --group dev pytest --cov
+uv run --group dev ruff check .
+uv run --group dev mypy
+```
+
+GitHub runs these on every push to `main` and every pull request, on Python 3.11 to 3.14. It also
+checks the workflows, the README, known vulnerabilities and the container image, and looks for
+security problems with CodeQL. Test coverage must stay at 90% or more.
 
 ## License
 

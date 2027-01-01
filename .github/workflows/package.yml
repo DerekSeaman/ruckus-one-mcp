@@ -48,18 +48,7 @@ jobs:
           grep -qx "version = \"${TAG#v}\"" release/pyproject.toml
           for arch in amd64 arm64; do
             docker buildx build --platform "linux/$arch" --load -t "test:$arch" -f Dockerfile release
-            docker run --rm --platform "linux/$arch" -v "$PWD/release/tests:/app/tests:ro" \
-              --entrypoint python "test:$arch" tests/test_lookups.py
-            # Start it as an MCP client would, and list its tools
-            tools=$({
-              echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
-              echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-              echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-              sleep 20
-            } | docker run --rm -i --platform "linux/$arch" "test:$arch" \
-              | jq -s 'map(select(.id == 2))[0].result.tools | length')
-            echo "$arch: $tools tools"
-            [ "$tools" -eq "$(grep -c '^@mcp.tool' release/ruckus_one.py)" ]
+            .github/test-image.sh "test:$arch" "linux/$arch" release
           done
 
       - name: Publish

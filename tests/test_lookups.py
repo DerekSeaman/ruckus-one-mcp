@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx2
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import ruckus_one as r  # noqa: E402
+import ruckus_one as r
 
 os.environ |= {"R1_TENANT_ID": "t1", "R1_CLIENT_ID": "c", "R1_CLIENT_SECRET": "s"}
 NOW = datetime.now(timezone.utc)

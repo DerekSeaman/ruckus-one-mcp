@@ -1,10 +1,12 @@
 import asyncio
 import ipaddress
+import itertools
 import json
 import logging
 import os
 import re
 import time
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -94,7 +96,8 @@ AP_FIELDS = [
     "healthStatus", "venueId", "apGroupId", "networkStatus", "firmwareVersion",
     "clientCount", "tags", "uptime", "lastSeenTime",
 ]
-AP_DETAIL_FIELDS = AP_FIELDS + [
+AP_DETAIL_FIELDS = [
+    *AP_FIELDS,
     "radioStatuses", "lanPortStatuses", "poePort", "poePortStatus", "meshEnabled", "meshRole",
     "switchSerialNumber", "afcStatus", "supportSecureBoot", "lastUpdatedTime",
 ]
@@ -103,7 +106,8 @@ SWITCH_FIELDS = [
     "venueName", "venueId", "firmwareVersion", "uptime", "clientCount", "alerts",
     "numOfPorts", "numOfUnits", "isStack", "syncedSwitchConfig", "operationalWarning",
 ]
-SWITCH_DETAIL_FIELDS = SWITCH_FIELDS + [
+SWITCH_DETAIL_FIELDS = [
+    *SWITCH_FIELDS,
     "switchName", "provisionName", "configReady", "configConflict", "cliApplied", "cloudPort",
     "cpu", "memory", "extIp", "subnetMask", "defaultGateway", "dns", "staticOrDynamic",
     "poeTotal", "poeFree", "poeUtilization", "stackMembers", "unitSerialNumbers", "tags",
@@ -468,7 +472,7 @@ def switch_online(switch: dict[str, Any]) -> bool:
 
 def flatten(value: Any, prefix: str = "") -> dict[str, Any]:
     if isinstance(value, dict):
-        out = {}
+        out: dict[str, Any] = {}
         for key, item in value.items():
             out |= flatten(item, f"{prefix}{key}.")
         return out
@@ -496,8 +500,9 @@ def overlay(base: dict[str, Any], change: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
     for key, value in change.items():
         old = out.get(key)
-        both = isinstance(value, dict) and isinstance(old, dict)
-        out[key] = overlay(old, value) if both else value
+        if isinstance(value, dict) and isinstance(old, dict):
+            value = overlay(old, value)
+        out[key] = value
     return out
 
 
@@ -913,7 +918,7 @@ def render(row: dict[str, Any]) -> str | None:
     """Fill in the placeholders of an event or alarm message, such as @@apName."""
     raw = row.get("message")
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(str(raw))
         template = parsed["message_template"]
     except (TypeError, ValueError, KeyError):
         return raw
@@ -966,7 +971,7 @@ async def with_names(
 
 
 async def read_events(
-    sources: list[str], hours: float, severity: list[str] | None = None
+    sources: list[str], hours: float, severity: Sequence[str] | None = None
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
     """Read events, newest first. Returns them, the period, and a warning if any are missing.
 
@@ -982,11 +987,11 @@ async def read_events(
         for i in range(count + 1)
     ]
     parts = [
-        {"fromTime": start, "toTime": end} for end, start in zip(edges, edges[1:], strict=False)
+        {"fromTime": start, "toTime": end} for end, start in itertools.pairwise(edges)
     ]
     filters: dict[str, Any] = {"entity_type": sources}
     if severity:
-        filters["severity"] = severity
+        filters["severity"] = list(severity)
     limit = asyncio.Semaphore(AT_ONCE)
 
     async def read_part(part: dict[str, str]) -> tuple[list[dict[str, Any]], bool]:
@@ -1272,9 +1277,10 @@ async def update_wifi_network(
         }.get(str(security))
         if before.get("type") not in ("psk", "guest") or not keys:
             raise ToolError("This network does not use a shared Wi-Fi password.")
-        if not re.fullmatch(r"[!-~][ -~]{6,61}[!-~]", passphrase) or re.search(r"`|\$\(", passphrase):
+        plain = re.fullmatch(r"[!-~][ -~]{6,61}[!-~]", passphrase)
+        if not plain or re.search(r"`|\$\(", passphrase):
             raise ToolError("passphrase must be 8 to 63 plain characters, without ` or $(.")
-        wlan |= {key: passphrase for key in keys}
+        wlan |= dict.fromkeys(keys, passphrase)
         warnings.append("Every device must be given the new password to reconnect.")
     if hide_ssid is not None:
         advanced["hideSsid"] = hide_ssid
@@ -1404,7 +1410,9 @@ async def set_switch_port(
     if risky and str(live.get("status") or "").lower() == "up":
         warnings.append("The port is in use; whatever is connected can lose its connection.")
     if not switch_online(switch):
-        warnings.append(f"The switch is {switch.get('deviceStatus')}, so the change may fail or wait.")
+        warnings.append(
+            f"The switch is {switch.get('deviceStatus')}, so the change may fail or wait."
+        )
     body = {k: v for k, v in without_nulls(expected).items() if k in PORT_SETTINGS}
     body.setdefault("ports", [port])
 
@@ -1430,7 +1438,7 @@ async def back_up_switch(
             approved it.
     """
     switch = await find_switch(switch_id)
-    name = (name or f"Backup-{datetime.now():%Y%m%d-%H%M%S}").strip()
+    name = (name or f"Backup-{datetime.now().astimezone():%Y%m%d-%H%M%S}").strip()
     if not re.fullmatch(r"[\w][\w .:-]{1,63}", name):
         raise ToolError("name must be 2 to 64 letters, digits, spaces or . : _ -")
     if not switch_online(switch):
@@ -1460,7 +1468,8 @@ async def back_up_switch(
 
 def slot_start(date: str, time_slot: str, zone: str | None) -> datetime:
     try:
-        start = datetime.strptime(f"{date} {time_slot[:5]}", "%Y-%m-%d %H:%M")
+        # The venue's time zone is added below
+        start = datetime.strptime(f"{date} {time_slot[:5]}", "%Y-%m-%d %H:%M")  # noqa: DTZ007
     except ValueError:
         raise ToolError("date must look like 2027-01-31.") from None
     try:
@@ -1524,22 +1533,24 @@ async def upgrade_switch_firmware(
     out: dict[str, Any] = {
         "target": target, "from": current, "to": wanted, "recommended": wanted == recommended,
     }
-    is_newer = newer(wanted, current)
-    if is_newer is None:
+    new, old = version_key(wanted), version_key(current)
+    if new is None or old is None:
         raise ToolError(f"Can't tell whether {wanted} is newer than {current}. Use the dashboard.")
-    if version_key(wanted) == version_key(current):
+    if new == old:
         return {"result": "Nothing to upgrade: the switch already runs this version.", **out}
-    if not is_newer:
+    if new < old:
         raise ToolError(f"{wanted} is older than {current}, and this server only upgrades.")
     if row.get("switchStatus") != "ONLINE":
         raise ToolError(f"The switch is {row.get('switchStatus')}; it must be ONLINE to upgrade.")
-    if row.get("connectedViaIpv6") and version_key(wanted) < (10010, "h", 5):
+    if row.get("connectedViaIpv6") and new < (10010, "h", 5):
         raise ToolError(
             f"The switch reaches RUCKUS One over IPv6, which {wanted} does not support. It "
             "would lose its connection."
         )
     venue_rows = await r1.read("POST", "/switchFirmwares/schedules/query", {})
-    venue = next((v for v in venue_rows or [] if v.get("venueId") == row["venueId"]), {})
+    venue: dict[str, Any] = next(
+        (v for v in venue_rows or [] if v.get("venueId") == row["venueId"]), {}
+    )
     if venue.get("manualOverride"):
         raise ToolError("Firmware management by RUCKUS One is turned off for this venue.")
 
@@ -1578,7 +1589,7 @@ async def upgrade_switch_firmware(
             "switch may also update its PoE firmware after it is back. They stay off until that "
             "is done, about 10 minutes more. Don't cut the switch's power meanwhile."
         )
-    if version_key(wanted)[0] != version_key(current)[0]:
+    if new[0] != old[0]:
         warnings.append("This moves to another release line; read its release notes first.")
     if wanted != recommended:
         warnings.append(f"RUCKUS recommends {recommended} for this model. Check the release "
@@ -1654,7 +1665,7 @@ PROBLEM = re.compile(r"fail|unable|not ?permitted|block|denied|reject|spoof", re
 def event_text(row: dict[str, Any]) -> str:
     """The name and wording of an event, without the names of devices filled in."""
     try:
-        wording = json.loads(row.get("raw_message") or row.get("message"))["message_template"]
+        wording = json.loads(str(row.get("raw_message") or row.get("message")))["message_template"]
     except (TypeError, ValueError, KeyError):
         wording = ""
     return f"{row.get('name') or ''} {wording}"
@@ -1725,7 +1736,7 @@ async def find_client(device: str) -> dict[str, Any]:
     if mac:
         found = [r for r in known if mac in (mac_key(r.get("macAddress")),
                                              mac_key(r.get("mldMacAddress")))]
-        found = found or [{"macAddress": same_text(device).upper(), "offline": True}]
+        found = found or [{"macAddress": str(same_text(device)).upper(), "offline": True}]
     else:
         found = [r for r in known if text in (
             str(r.get(k) or "").casefold() for k in ("alias", "hostname", "ipAddress"))]
@@ -1790,7 +1801,7 @@ async def list_client_aliases(search: str | None = None, limit: int = 200) -> di
         mac_key(r.get(k)): (r.get("apInformation") or {}).get("name") or "unknown AP"
         for r in online for k in ("macAddress", "mldMacAddress")
     }
-    rows = [
+    rows: list[dict[str, Any]] = [
         {"alias": alias, "macAddress": ":".join(re.findall("..", mac)).upper(),
          "on_wifi": mac in ap_of, "apName": ap_of.get(mac)}
         for mac, alias in sorted(aliases.items(), key=lambda a: a[1].casefold())

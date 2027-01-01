@@ -1,0 +1,108 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 13 * * 1" # weekly, to catch newly reported vulnerabilities
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: "1"
+
+jobs:
+  lint:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --group dev
+      - name: Lock file is up to date
+        if: always()
+        run: env -u UV_FROZEN uv lock --check
+      - name: Python style and common bugs (ruff)
+        if: always()
+        run: uv run --group dev ruff check --output-format github .
+      - name: Python types (mypy)
+        if: always()
+        run: uv run --group dev mypy
+      - name: Workflows (actionlint)
+        if: always()
+        run: uv run --group dev actionlint
+      - name: Workflow security (zizmor)
+        if: always()
+        run: uv run --group dev zizmor --offline .github
+      - name: Shell scripts (shellcheck)
+        if: always()
+        run: shellcheck .github/*.sh
+      - name: Documentation (markdownlint)
+        if: always()
+        run: npx --yes markdownlint-cli2@0.25.0 "**/*.md" "#.venv"
+
+  test:
+    name: Tests on Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - *checkout
+      - *uv
+      - name: Run the tests
+        env:
+          UV_PYTHON: ${{ matrix.python }}
+        run: uv run --group dev pytest --cov --cov-report term --cov-report markdown:coverage.md --cov-fail-under 90
+      - name: Show the coverage
+        if: always() && matrix.python == '3.13'
+        run: if [ -f coverage.md ]; then cat coverage.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *uv
+      - name: Check what the server installs (pip-audit)
+        run: |
+          uv export --quiet --no-dev --output-file requirements.txt
+          uv run --group dev pip-audit --requirement requirements.txt --require-hashes --disable-pip
+
+  image:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - run: docker build --tag test .
+      - run: .github/test-image.sh test linux/amd64 .
+
+  passed:
+    name: All checks
+    if: always()
+    needs: [lint, test, audit, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every check passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ]; done
