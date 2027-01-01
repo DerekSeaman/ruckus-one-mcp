@@ -253,7 +253,9 @@ async def test_lookups():
     assert [p["portIdentifier"] for p in (await r.list_switch_ports(IDLE))["items"]] == ["1/1/1"]
     assert (await r.get_switch_port(SWITCH, " 1/1/8 "))["untaggedVlan"] == "10"
     await fails(r.get_switch_port(SWITCH, "1/1/99"), "Found 0 ports")
-    assert (await r.list_clients("switch"))["items"][0]["clientName"] == "nas"
+    assert (await r.list_clients("switch"))["items"] == [
+        {"name": "nas", "macAddress": "AA:BB:CC:00:00:09", "switchName": "Rack"}]
+    assert (await r.list_clients("switch", detail="full"))["items"][0]["clientName"] == "nas"
     assert (await r.list_wifi_networks())["items"][0]["venues"] == ["House"]
 
     network = await r.get_wifi_network("n1")

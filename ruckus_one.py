@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -150,6 +151,9 @@ ALARM_FIELDS = [
 # Names that events and alarms refer to only by ID, looked up separately
 RELATED_NAMES = ["venueName", "apName", "networkName", "switchName"]
 Source = Literal["all", "client", "ap", "switch", "network"]
+GroupBy = Literal[
+    "event", "severity", "ap", "channel", "client", "network", "switch", "day", "hour",
+]
 # What a port update accepts. It takes the whole set, so set_switch_port sends the current
 # values back along with the changed ones.
 PORT_SETTINGS = [
@@ -875,26 +879,60 @@ async def add_aliases(
     return {}
 
 
+def client_summary(row: dict[str, Any], connection: str) -> dict[str, Any]:
+    """The few facts about a client that most questions need."""
+    if connection == "switch":
+        name = row.get("alias") or row.get("clientName") or row.get("dhcpClientHostName")
+        return {
+            "name": name, "macAddress": row.get("clientMac"),
+            "ipAddress": row.get("clientIpv4Addr"), "vlan": row.get("clientVlan"),
+            "switchName": row.get("switchName"), "switchPort": row.get("switchPort"),
+        }
+    signal = row.get("signalStatus") or {}
+    return {
+        "name": row.get("alias") or row.get("hostname"), "macAddress": row.get("macAddress"),
+        "ipAddress": row.get("ipAddress"), "apName": (row.get("apInformation") or {}).get("name"),
+        "ssid": (row.get("networkInformation") or {}).get("ssid"), "band": row.get("band"),
+        "channel": (row.get("radioStatus") or {}).get("channel"),
+        "rssi": signal.get("rssi"), "snr": signal.get("snr"),
+    }
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def list_clients(
     connection: Literal["wireless", "switch"] = "wireless",
     search: str | None = None,
     limit: int = 100,
+    detail: Literal["summary", "full"] = "summary",
 ) -> dict[str, Any]:
-    """List client devices.
+    """List client devices, with a short summary of each.
+
+    For one Wi-Fi client, use get_client_details. Use detail="full" only when you need something
+    the summary leaves out, such as traffic, OS, BSSID or VLAN, for several clients.
 
     Args:
         connection: "wireless" for Wi-Fi clients, "switch" for devices on ICX switch ports
-        search: Text to find in any returned field, such as an alias, hostname, MAC, IP, SSID,
-            AP name or switch name
+        search: Text to find in any field, even one the summary leaves out, such as an alias,
+            hostname, MAC, IP, OS, SSID, AP name or switch name
         limit: Most clients to return; "matched" always gives the full number
+        detail: "summary" for name, addresses, AP or switch port, network and signal. "full" for
+            every field, at about four times the size.
     """
     path, fields = CLIENT_SOURCES[connection]
     rows, complete = await r1.query(path, fields)
     note = await add_aliases(rows)
     matched = [r for r in rows if matches(r, search)]
-    fields = fields if "alias" in fields else ["alias", *fields]
-    return {**note, **result(rows, complete, matched, fields, limit)}
+    if detail == "full":
+        fields = fields if "alias" in fields else ["alias", *fields]
+        return {**note, **result(rows, complete, matched, fields, limit)}
+    short = [client_summary(r, connection) for r in matched[: max(1, limit)]]
+    out = result(rows, complete, short, list(client_summary({}, connection)), limit)
+    out["matched"] = len(matched)
+    left_out = (
+        "hostname if it has an alias, VLAN, BSSID, traffic, OS, venue and connection time"
+        if connection == "wireless" else "description, IPv6 address, type, OS and venue"
+    )
+    return {**note, "note": f'Left out: {left_out}. Use detail="full" for these.', **out}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1035,6 +1073,48 @@ async def read_events(
     )
 
 
+def message_channel(row: dict[str, Any]) -> str | None:
+    """The Wi-Fi channel an event is about, if it names exactly one."""
+    try:
+        channel = json.loads(str(row.get("message")))["data"]["channel"]
+        if channel:
+            return str(channel)
+    except (TypeError, ValueError, KeyError):
+        pass
+    found = set(re.findall(r"\bchannel\W{1,3}(\d{1,3})\b", render(row) or "", re.I))
+    return found.pop() if len(found) == 1 else None
+
+
+def group_events(
+    rows: list[dict[str, Any]], group_by: list[GroupBy], limit: int
+) -> dict[str, Any]:
+    """Count events by every combination of the given things, most frequent first."""
+    def value(row: dict[str, Any], key: str) -> str:
+        if key in ("day", "hour"):
+            when = event_time(row)
+            return f"{when.astimezone():{'%Y-%m-%d' if key == 'day' else '%H:00'}}" if when else ""
+        names = {
+            "event": ["name"], "severity": ["severity"], "channel": ["channel"],
+            "ap": ["apName", "apMac"], "network": ["networkName", "ssid"],
+            "switch": ["switchName"], "client": ["alias", "hostname", "clientMac"],
+        }[key]
+        return next((str(row[n]) for n in names if row.get(n)), "")
+
+    counts = Counter(tuple(value(r, k) or "(not given)" for k in group_by) for r in rows)
+    ordered = sorted(counts.items(), key=lambda c: (-c[1], c[0]))
+    out: dict[str, Any] = {"matched": len(rows), "groups_total": len(ordered)}
+    if len(ordered) > limit:
+        rest = sum(n for _, n in ordered[limit:])
+        out["warning"] = (
+            f"{len(ordered) - limit} smaller groups with {rest} events are not shown. Raise limit "
+            "or group by fewer things."
+        )
+    out["groups"] = [
+        {**dict(zip(group_by, key, strict=True)), "count": n} for key, n in ordered[:limit]
+    ]
+    return out
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def list_events(
     source: Source = "all",
@@ -1042,11 +1122,15 @@ async def list_events(
     search: str | None = None,
     severity: list[Literal["Critical", "Major", "Minor", "Warning", "Info"]] | None = None,
     limit: int = 50,
+    group_by: list[GroupBy] | None = None,
 ) -> dict[str, Any]:
     """List what happened to clients, APs, switches and Wi-Fi networks, newest first.
 
     Use it to find out why a client could not connect or dropped: look at the client's events,
     then at its AP's events for the same time.
+
+    To count events or look for a pattern, use group_by instead of reading the events yourself. It
+    counts every matching event and returns only the totals.
 
     Args:
         source: "client" for connects, disconnects, roaming and failed sign-ins or addresses,
@@ -1056,14 +1140,30 @@ async def list_events(
         search: Text to find in any returned field, such as a client alias, MAC, hostname, AP
             name, SSID or venue
         severity: Only these severities. Many client failures are only Info.
-        limit: Most events to return; "matched" always gives the full number
+        limit: Most events, or groups, to return; "matched" always gives the full number
+        group_by: Return counts instead of events, for each combination of these. ["ap",
+            "channel"] counts events per channel of each AP, and ["hour"] shows the time of day.
+            Days and hours are in this server's time zone.
     """
     sources = ["CLIENT", "AP", "SWITCH", "NETWORK"] if source == "all" else [source.upper()]
     rows, period, gaps = await read_events(sources, hours, severity)
     shown = max(1, limit)
-    named = await with_names("/events/metas/query", rows if search else rows[:shown], period)
-    note = await add_aliases(named)
+    groups = list(dict.fromkeys(group_by or []))
+    if "channel" in groups:
+        for row in rows:
+            row["channel"] = message_channel(row)
+    if search or {"ap", "network", "switch"} & set(groups):
+        named = await with_names("/events/metas/query", rows, period)
+    else:
+        named = rows if groups else await with_names(
+            "/events/metas/query", rows[:shown], period)
+    note = await add_aliases(named) if search or not groups or "client" in groups else {}
     matched = [r for r in named if matches(r, same_text(search))] if search else rows
+    if groups:
+        about = {"since": period["fromTime"], "time_zone": f"{datetime.now().astimezone():%Z}"}
+        counted = group_events(matched, groups, shown)
+        warning = " ".join(w["warning"] for w in (gaps, counted) if "warning" in w)
+        return {**note, **about, **counted, **({"warning": warning} if warning else {})}
     for row in matched[:shown]:
         try:
             when = datetime.fromisoformat(str(row["event_datetime"])).astimezone()
