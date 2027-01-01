@@ -211,10 +211,10 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   upgrade, failed client connections, and the other Wi-Fi network settings.
 - **Added in this fork, on a live tenant (North America):** aliases, client details and the age of
   readings, client quality, roaming, Wi-Fi Calling profiles, network deployment, radio and steering
-  settings, and the problem summary.
+  settings, the problem summary, and event searches over 14 days.
 - **Added in this fork, only against a simulated RUCKUS One:** the list of predefined Wi-Fi Calling
-  carriers, and the handling of slow event searches. Run these checks with
-  `uv run python tests/test_lookups.py`.
+  carriers, and what happens when an event search gets a late answer or none. Run these checks
+  with `uv run python tests/test_lookups.py`.
 - **Not tested:** the Europe and Asia regions.
 
 ## License
