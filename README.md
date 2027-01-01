@@ -138,6 +138,36 @@ Apart from backups and upgrades, it can't create anything, and it can't delete a
 
 5. Restart the client. After changing `.env`, restart it again.
 
+### With Docker instead
+
+Each release is also a [container image](https://github.com/DerekSeaman/ruckus-one-mcp/pkgs/container/ruckus-one-mcp)
+for Intel/AMD and ARM, so you need neither uv nor a copy of this repository. Create the
+application token as above, then add the server to your client like this:
+
+```json
+{
+  "mcpServers": {
+    "ruckus-one": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i",
+        "-e", "R1_CLIENT_ID", "-e", "R1_CLIENT_SECRET", "-e", "R1_TENANT_ID", "-e", "R1_REGION",
+        "ghcr.io/derekseaman/ruckus-one-mcp:1.0.0"
+      ],
+      "env": {
+        "R1_CLIENT_ID": "your client ID",
+        "R1_CLIENT_SECRET": "your client secret",
+        "R1_TENANT_ID": "your tenant ID",
+        "R1_REGION": "na"
+      }
+    }
+  }
+}
+```
+
+This keeps the client secret in your client's settings file, so keep that file private. Hermes
+Agent can read the values from its `.env` instead, as shown above.
+
 ## How changes work
 
 - Without `confirm=true`, a change tool changes nothing and returns a preview.
