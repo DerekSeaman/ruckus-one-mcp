@@ -1,4 +1,6 @@
 {
   // Same width as the code. Tables, code and headings may be wider.
-  "MD013": {"line_length": 100, "tables": false, "code_blocks": false, "headings": false}
+  "MD013": {"line_length": 100, "tables": false, "code_blocks": false, "headings": false},
+  // Each version in the changelog has the same headings
+  "MD024": {"siblings_only": true}
 }

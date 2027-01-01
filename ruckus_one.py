@@ -1115,6 +1115,20 @@ def group_events(
     return out
 
 
+def without_repeats(row: dict[str, Any]) -> dict[str, Any]:
+    """Drop what an event says twice: IDs of things it also names, and equal values."""
+    drop = set()
+    if row.get("alias"):
+        drop.add("hostname")
+    if row.get("apName"):
+        drop |= {"apMac", "serialNumber"}
+    if row.get("networkName") == row.get("ssid"):
+        drop.add("networkName")
+    if mac_key(row.get("macAddress")) == mac_key(row.get("clientMac")):
+        drop.add("macAddress")
+    return {k: v for k, v in row.items() if k not in drop}
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def list_events(
     source: Source = "all",
@@ -1123,6 +1137,7 @@ async def list_events(
     severity: list[Literal["Critical", "Major", "Minor", "Warning", "Info"]] | None = None,
     limit: int = 50,
     group_by: list[GroupBy] | None = None,
+    detail: Literal["summary", "full"] = "summary",
 ) -> dict[str, Any]:
     """List what happened to clients, APs, switches and Wi-Fi networks, newest first.
 
@@ -1144,6 +1159,8 @@ async def list_events(
         group_by: Return counts instead of events, for each combination of these. ["ap",
             "channel"] counts events per channel of each AP, and ["hour"] shows the time of day.
             Days and hours are in this server's time zone.
+        detail: "summary" leaves out repeats: an AP's MAC and serial number when the event gives
+            its name, and a client's hostname when it has an alias. "full" has every field.
     """
     sources = ["CLIENT", "AP", "SWITCH", "NETWORK"] if source == "all" else [source.upper()]
     rows, period, gaps = await read_events(sources, hours, severity)
@@ -1173,9 +1190,12 @@ async def list_events(
     fields = ["time", "message", "name", "severity", "entity_type", "alias", *EVENT_FIELDS[7:],
               *RELATED_NAMES]
     fields.remove("venueId")
+    events = matched[:shown]
+    if detail == "summary":
+        events = [without_repeats(r) for r in events]
     return {**note, **gaps, "since": period["fromTime"],
             "event_counts": count_by(matched, "name"),
-            **result(rows, True, matched, fields, shown)}
+            **result(rows, True, events, fields, shown), "matched": len(matched)}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1876,7 +1896,7 @@ async def client_events(
 
 
 def event_brief(row: dict[str, Any]) -> dict[str, Any]:
-    return tidy({**row, "time": local_time(event_time(row))}, [
+    return tidy({**without_repeats(row), "time": local_time(event_time(row))}, [
         "time", "message", "name", "severity", "reason", "alias", "hostname", "clientMac",
         "apName", "ssid", "networkName", "radio", "receivedSignalStrength",
     ])
@@ -1926,6 +1946,9 @@ async def get_client_details(device: str, hours: float = 24) -> dict[str, Any]:
     wifiCallingStatus are shown if RUCKUS One sends them, but it may leave them out even during a
     call. If they are missing, the answer is unknown, not "off".
 
+    All the events are this client's. The 10 newest problems are in "latest_problems", and the 5
+    newest other events are in "latest_other_events".
+
     Args:
         device: The client's alias, MAC address, hostname or IP address
         hours: How far back to look for events, up to 2160 (90 days)
@@ -1935,6 +1958,15 @@ async def get_client_details(device: str, hours: float = 24) -> dict[str, Any]:
     events, about = await client_events(client, hours)
     await add_aliases(events, {mac_key(client.get("macAddress")): client.get("alias") or ""})
     problems = [e for e in events if is_problem(e)]
+    others = [e for e in events if not is_problem(e)]
+
+    def brief(row: dict[str, Any]) -> dict[str, Any]:
+        """One event, without repeating who the client is."""
+        out = event_brief(row)
+        same = mac_key(out.get("clientMac")) == mac_key(client.get("macAddress"))
+        drop = {"alias", "hostname", *(["clientMac"] if same else [])}
+        return {k: v for k, v in out.items() if k not in drop}
+
     return {
         **found["note"],
         "connected": found["connected"],
@@ -1944,8 +1976,8 @@ async def get_client_details(device: str, hours: float = 24) -> dict[str, Any]:
             **about,
             "counts": count_by(events, "name"),
             "problem_count": len(problems),
-            "latest_problems": [event_brief(e) for e in problems[:-11:-1]],
-            "latest": [event_brief(e) for e in events[:-6:-1]],
+            "latest_problems": [brief(e) for e in problems[:-11:-1]],
+            "latest_other_events": [brief(e) for e in others[:-6:-1]],
         },
     }
 

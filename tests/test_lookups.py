@@ -200,9 +200,43 @@ async def test_details():
     out = await r.get_client_details("Alex-Phone")
     assert out["client"]["wifiCallingStatus"]["qosPriority"] == "Voice"
     assert out["client"]["apInformation"]["bssid"] and out["client"]["radioStatus"]["channel"] == 36
-    assert out["events"]["problem_count"] == 0 and len(out["events"]["latest"]) == 5
+    latest = out["events"]["latest_other_events"]
+    assert out["events"]["problem_count"] == 0 and len(latest) == 5
+    assert not any("alias" in e or "hostname" in e for e in latest)
+    # Only the event under the phone's other address still says which address it was
+    assert [e["clientMac"] for e in latest if "clientMac" in e] == [MLD]
+    assert latest[0]["apName"] == "Office" and latest[0]["time"] > latest[-1]["time"]
     out = await r.get_client_details("tv-hostname")
     assert out["events"]["problem_count"] == 1  # being unblocked is not a problem
+    assert [e["name"] for e in out["events"]["latest_problems"]] == ["UserAuthFailed"]
+    assert [e["name"] for e in out["events"]["latest_other_events"]] == [
+        "UserUnBlockByBarringRule"]
+
+
+async def test_event_repeats():
+    start()
+    before = EVENTS[:]
+    ids = {"apMac": "11:22:33:44:55:66", "serialNumber": "S1", "ssid": "Home"}
+    try:
+        EVENTS[:] = [
+            (event("r1", 1, "UserConnected", "x", hostname="iPhone", macAddress=PHONE, **ids),
+             "Office"),
+            (event("r2", 2, "UserConnected", "x", TV, hostname="tv", **ids | {"ssid": "TVs"}),
+             None),
+        ]
+        named, unnamed = (await r.list_events())["items"]
+        assert named["alias"] == "Alex-Phone" and named["apName"] == "Office"
+        assert named["clientMac"] == PHONE and named["ssid"] == "Home"
+        assert not {"hostname", "apMac", "serialNumber", "networkName", "macAddress"} & set(named)
+        # Without an alias or AP name, the other identifiers are all there is
+        assert unnamed["hostname"] == "tv" and unnamed["serialNumber"] == "S1"
+        assert unnamed["apMac"] and unnamed["networkName"] == "Home" and unnamed["ssid"] == "TVs"
+        full = (await r.list_events(detail="full"))["items"][0]
+        assert full["hostname"] == "iPhone" and full["serialNumber"] == "S1" and full["apMac"]
+        out = await r.list_events(search="11:22:33:44:55:66", limit=1)  # still searchable
+        assert (out["total"], out["matched"], out["returned"]) == (2, 2, 1)
+    finally:
+        EVENTS[:] = before
 
 
 async def test_roaming():

@@ -59,7 +59,7 @@ Things to ask:
 | `get_radio_settings` | Channel, width and power settings of an AP or venue |
 | `get_steering_settings` | Load balancing, sticky client steering and admission control of an AP or venue |
 | `get_network_problems` | Active alarms and recent problem events, counted by type, AP, network and client |
-| `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back, or counts by AP, channel, client, hour and more with `group_by` |
+| `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back, or counts by AP, channel, client, hour and more with `group_by`. `detail="full"` adds IDs of things already named |
 | `list_alarms` | Active or cleared alarms |
 | `ping_from_ap`, `traceroute_from_ap` | Tests run by an AP toward an address you give |
 | `reboot_ap` | **Change:** reboots one AP |
