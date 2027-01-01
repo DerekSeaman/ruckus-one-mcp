@@ -24,6 +24,8 @@ lookups for troubleshooting Wi-Fi. Everything it adds is read-only.
 - **Where a Wi-Fi network is active:** its bands, VLAN and schedule in each venue and AP group.
 - **Radio and steering settings:** channels, width, power, load balancing, sticky client steering
   and client admission control.
+- **Smaller answers:** client lists are short unless you ask for every field, and events can be
+  counted by AP, channel, client, day or hour without the AI model reading each one.
 - **Problem summary:** active alarms and recent problem events by type, AP, network and client.
 
 Things to ask:
@@ -31,6 +33,7 @@ Things to ask:
 - "Show the Wi-Fi details for Alex's phone."
 - "How has the living room TV roamed in the last 24 hours?"
 - "Is anything wrong with the Wi-Fi today?"
+- "Count this week's jamming warnings by AP, channel and hour of day."
 - "Which networks are on 6 GHz, and what channel width does the office AP use?"
 - "Which carriers are in my Wi-Fi Calling profiles, and what priority do they get?"
 
@@ -44,7 +47,7 @@ Things to ask:
 | `list_switch_ports`, `get_switch_port` | Ports with link, VLANs, PoE and neighbor; port settings |
 | `list_switch_firmware` | Each switch's firmware, the version RUCKUS recommends and planned upgrades |
 | `list_switch_backups` | The configuration backups RUCKUS One holds for a switch |
-| `list_clients` | Clients: `wireless` or `switch` |
+| `list_clients` | Clients, `wireless` or `switch`: a short summary of each, or every field with `detail="full"` |
 | `list_client_aliases` | Every saved client alias, whether or not the client is online |
 | `get_client_details` | One client by alias, MAC, hostname or IP: AP, BSSID, channel, signal, traffic and recent problems |
 | `check_client_quality` | Several readings of a client's signal and traffic over up to a minute, and how old they are |
@@ -56,7 +59,7 @@ Things to ask:
 | `get_radio_settings` | Channel, width and power settings of an AP or venue |
 | `get_steering_settings` | Load balancing, sticky client steering and admission control of an AP or venue |
 | `get_network_problems` | Active alarms and recent problem events, counted by type, AP, network and client |
-| `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back |
+| `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back, or counts by AP, channel, client, hour and more with `group_by` |
 | `list_alarms` | Active or cleared alarms |
 | `ping_from_ap`, `traceroute_from_ap` | Tests run by an AP toward an address you give |
 | `reboot_ap` | **Change:** reboots one AP |
@@ -154,7 +157,7 @@ application token as above, then add the server to your client like this:
       "args": [
         "run", "--rm", "-i",
         "-e", "R1_CLIENT_ID", "-e", "R1_CLIENT_SECRET", "-e", "R1_TENANT_ID", "-e", "R1_REGION",
-        "ghcr.io/derekseaman/ruckus-one-mcp:1.0.0"
+        "ghcr.io/derekseaman/ruckus-one-mcp:1"
       ],
       "env": {
         "R1_CLIENT_ID": "your client ID",
@@ -166,6 +169,8 @@ application token as above, then add the server to your client like this:
   }
 }
 ```
+
+The tag `:1` is the newest 1.x release. Use a full version, such as `:1.0.0`, to stay on that one.
 
 This keeps the client secret in your client's settings file, so keep that file private. Hermes
 Agent can read the values from its `.env` instead, as shown above.
@@ -243,7 +248,8 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   upgrade, failed client connections, and the other Wi-Fi network settings.
 - **Added in this fork, on a live tenant (North America):** aliases, client details and the age of
   readings, client quality, roaming, Wi-Fi Calling profiles, network deployment, radio and steering
-  settings, the problem summary, and event searches over 14 days.
+  settings, the problem summary, event searches over 14 days, and event counts by AP, channel, day
+  and hour.
 - **Added in this fork, only against a simulated RUCKUS One:** the list of predefined Wi-Fi Calling
   carriers, and what happens when an event search gets a late answer or none.
 - **Not tested:** the Europe and Asia regions.

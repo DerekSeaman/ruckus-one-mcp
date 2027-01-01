@@ -169,7 +169,7 @@ async def test_aliases():
     assert [(i["alias"], i["on_wifi"]) for i in out["items"]] == [
         ("Alex-Phone", True), ("Old-Tablet", False)]
     assert (await r.list_client_aliases(search="aa-bb-cc-00-00-03"))["matched"] == 1
-    assert (await r.list_clients(search="alex"))["items"][0]["hostname"] == "iPhone"
+    assert (await r.list_clients(search="alex"))["items"][0]["name"] == "Alex-Phone"
     out = await r.list_events(search="alex-phone")
     assert out["matched"] >= 5 and out["items"][0]["alias"] == "Alex-Phone"
 
@@ -271,6 +271,56 @@ async def test_problems():
     assert out["active_alarm_count"] == 1 and out["problem_events"] == 2
     assert out["by_type"] == {"ApDisconnected": 1, "UserAuthFailed": 1}
     assert out["by_ap"] == {"Office": 2} and list(out["by_client"]) == [TV]
+
+
+async def test_client_list():
+    start()
+    out = await r.list_clients(search="11be")  # found by a field that the summary leaves out
+    assert out["matched"] == 2 and out["items"][0] == {
+        "name": "Alex-Phone", "macAddress": PHONE, "ipAddress": "10.0.0.1", "apName": "Office",
+        "ssid": "Home", "band": "5 GHz", "channel": 36, "rssi": -61, "snr": 35}
+    full = await r.list_clients(detail="full")
+    assert full["items"][0]["trafficStatus"] and full["items"][0]["hostname"] == "iPhone"
+    assert 'detail="full"' in out["note"] and "note" not in full
+    assert len(json.dumps(out["items"])) * 2 < len(json.dumps(full["items"]))
+    out = await r.list_clients(limit=1)
+    assert (out["matched"], out["returned"]) == (2, 1)
+
+
+async def test_event_groups():
+    tenant, before = start(), EVENTS[:]
+    try:
+        text = "Jamming attack is detected by AP @@apName on channel "
+        EVENTS[:] = [
+            *((event(f"j{i}", i, "Jam", text + "11", None, "Warning", "AP"), "Loft")
+              for i in range(1, 250)),
+            (event("k1", 300, "Jam", text + "1", None, "Warning", "AP"), "Den"),
+            (event("k2", 301, "ApRFChannelChanged", "channel 36 to channel 149", None, "Info",
+                   "AP"), "Den"),
+            *before,
+        ]
+        out = await r.list_events(source="ap", search="jamming", group_by=["ap", "channel"])
+        assert out["matched"] == 250 and out["groups"] == [  # all of them, not only the first 50
+            {"ap": "Loft", "channel": "11", "count": 249},
+            {"ap": "Den", "channel": "1", "count": 1}]
+        assert "items" not in out and "warning" not in out and out["time_zone"]
+        out = await r.list_events(group_by=["channel"], search="Den")
+        assert {"channel": "(not given)", "count": 2} in out["groups"]  # one names two channels
+
+        tenant.seen.clear()
+        out = await r.list_events(group_by=["hour", "day", "hour"])
+        assert sum(g["count"] for g in out["groups"]) == out["matched"] == len(EVENTS)
+        assert all(re.fullmatch(r"\d\d:00", g["hour"]) for g in out["groups"])
+        assert not any("metas" in path or "aliases" in path for _, path in tenant.seen)
+        out = await r.list_events(group_by=["event"], limit=1)
+        assert len(out["groups"]) == 1 and "smaller groups" in out["warning"]
+        out = await r.list_events(source="client", group_by=["client"])
+        assert out["groups"][0]["client"] == "Alex-Phone"
+        tenant.too_slow = lambda number, end: end < NOW - timedelta(hours=100)
+        out = await r.list_events(hours=168, group_by=["event"], limit=1)
+        assert "did not answer in time" in out["warning"] and "smaller groups" in out["warning"]
+    finally:
+        EVENTS[:] = before
 
 
 async def test_slow_events():
