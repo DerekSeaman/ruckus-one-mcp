@@ -62,6 +62,7 @@ class Tenant:
 
     def __init__(self):
         self.seen, self.deny, self.only_v1, self.reads = [], "", False, 0
+        self.slow, self.too_slow = [], lambda request_number, end: False
         self.clients = [
             client(PHONE, "iPhone", "Office", -60, mldMacAddress=MLD, wifiCallingEnabled=True,
                    wifiCallingStatus={"carrierName": "Carrier", "qosPriority": "Voice"}),
@@ -103,8 +104,13 @@ class Tenant:
                 c["trafficStatus"]["trafficToClient"] += 100 * self.reads
             return rows(found)
         if path == "/events/query":
-            kinds = body["filters"]["entity_type"]
-            return rows([dict(e) for e, _ in EVENTS if e["entity_type"] in kinds])
+            f = body["filters"]
+            start, end = (datetime.fromisoformat(f[k]) for k in ("fromTime", "toTime"))
+            self.slow.append(1)
+            if self.too_slow(len(self.slow), end):
+                raise httpx2.ReadTimeout("slow", request=request)
+            return rows([dict(e) for e, _ in EVENTS if e["entity_type"] in f["entity_type"]
+                         and start <= datetime.fromisoformat(e["event_datetime"]) <= end])
         if path == "/events/metas/query":
             return rows([{"id": e["id"], "apName": ap, "networkName": "Home"}
                          for e, ap in EVENTS if e["id"] in body["filters"]["id"]])
@@ -160,7 +166,7 @@ async def fails(call, text):
 async def test_aliases():
     start()
     out = await r.list_client_aliases()
-    assert [(i["alias"], i["connected"]) for i in out["items"]] == [
+    assert [(i["alias"], i["on_wifi"]) for i in out["items"]] == [
         ("Alex-Phone", True), ("Old-Tablet", False)]
     assert (await r.list_client_aliases(search="aa-bb-cc-00-00-03"))["matched"] == 1
     assert (await r.list_clients(search="alex"))["items"][0]["hostname"] == "iPhone"
@@ -207,6 +213,7 @@ async def test_roaming():
     assert out["bounce_count"] == 1 and out["bounces"][0]["between"] == ["Office", "Kitchen"]
     assert out["bounces"][0]["back_after_seconds"] == 60 and out["weak_signal_steps"] == 1
     assert out["minutes_on_each_ap"] == {"Den": 30.0, "Office": 29.0, "Kitchen": 1.0}
+    assert 1379 <= out["minutes_before_first_step"] <= 1381
     assert len((await r.get_client_roaming("Alex-Phone", limit=2))["steps"]) == 2
     assert (await r.get_client_roaming("old-tablet"))["steps"] == []
     await fails(r.get_client_roaming("Alex-Phone", hours=0), "hours must be")
@@ -264,6 +271,46 @@ async def test_problems():
     assert out["active_alarm_count"] == 1 and out["problem_events"] == 2
     assert out["by_type"] == {"ApDisconnected": 1, "UserAuthFailed": 1}
     assert out["by_ap"] == {"Office": 2} and list(out["by_client"]) == [TV]
+
+
+async def test_slow_events():
+    tenant = start()
+    assert (await r.list_events(hours=168))["total"] == len(EVENTS)
+    assert len(tenant.slow) == 7  # a week is read in seven parts
+    tenant.slow.clear()
+    assert (await r.list_events(hours=2160))["total"] == len(EVENTS) and len(tenant.slow) == 45
+
+    tenant = start()
+    tenant.too_slow = lambda number, end: number == 1
+    out = await r.list_events(hours=24)  # one late answer is asked for again
+    assert out["total"] == len(EVENTS) and "warning" not in out and len(tenant.slow) == 2
+
+    tenant = start()
+    tenant.too_slow = lambda number, end: end < NOW - timedelta(hours=100)
+    out = await r.list_events(hours=168)  # a part that never comes doesn't lose the rest
+    assert out["total"] == len(EVENTS) and out["warning"].count(" to ") == 1
+    assert "warning" in await r.get_client_roaming("Alex-Phone", hours=168)
+    assert "warning" in await r.get_network_problems(hours=168)
+
+    tenant = start()
+    tenant.too_slow = lambda number, end: True
+    await fails(r.list_events(hours=168), "ReadTimeout")
+
+    tenant, query, wait = start(), r.r1.query, r.EVENTS_WAIT
+
+    async def stuck(path, fields, filters=None):
+        if path == "/events/query" and datetime.fromisoformat(filters["toTime"]) < (
+            NOW - timedelta(hours=100)
+        ):
+            await asyncio.sleep(60)
+        return await query(path, fields, filters)
+
+    r.r1.query, r.EVENTS_WAIT = stuck, 0.5
+    try:
+        out = await r.list_events(hours=168)
+        assert out["total"] == len(EVENTS) and out["warning"].count(" to ") == 1
+    finally:
+        r.r1.query, r.EVENTS_WAIT = query, wait
 
 
 async def test_only_reads():

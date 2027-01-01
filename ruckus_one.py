@@ -35,6 +35,9 @@ PAGE_SIZE = 500
 MAX_PAGES = 20
 ACTIVITY_WAIT = 60  # seconds to wait for RUCKUS One to finish a change
 ACTIVITY_APPEARS = 15  # seconds until a change that can be followed should be listed
+EVENT_TIMEOUT = 60.0  # seconds to wait for each page of events, which can be slow to arrive
+EVENTS_WAIT = 200  # seconds for a whole event search; what has arrived by then is used
+AT_ONCE = 3  # event requests to send at the same time
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 WRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False)
 
@@ -176,6 +179,10 @@ SECRET = re.compile(r"pass(word|phrase)|secret|wepHexKey|portalKey|sharedKey|pri
 UNORDERED = {"taggedVlans", "ports"}
 
 
+class TooSlow(ToolError):
+    """RUCKUS One did not answer in time."""
+
+
 class RuckusOne:
     """Minimal RUCKUS One client limited to the READS and WRITABLE requests."""
 
@@ -197,6 +204,8 @@ class RuckusOne:
         host = f"https://{self.domain}" if url.startswith("/oauth2/") else f"https://api.{self.domain}"
         if url.endswith("/diagnosisCommands"):
             kwargs["timeout"] = 90.0  # the answer comes only when the test is done
+        elif url.startswith(("/events/", "/alarms/")):
+            kwargs["timeout"] = EVENT_TIMEOUT
         try:
             return await self.http.request(method, host + url, **kwargs)
         except httpx2.HTTPError as e:
@@ -206,7 +215,8 @@ class RuckusOne:
             )
             if changing and not url.endswith("/diagnosisCommands"):
                 unsure = " The change may or may not have been made; check before trying again."
-            raise ToolError(f"No answer from RUCKUS One ({type(e).__name__}).{unsure}") from None
+            kind = TooSlow if isinstance(e, httpx2.TimeoutException) else ToolError
+            raise kind(f"No answer from RUCKUS One ({type(e).__name__}).{unsure}") from None
 
     async def sign_in(self, stale: str | None) -> str:
         async with self.lock:
@@ -284,10 +294,18 @@ class RuckusOne:
     async def read(
         self, method: str, path: str, body: Any = None, media: str | None = None
     ) -> Any:
-        # The events service answers 500 now and then when it is busy
-        retry = {429, 500} if path.startswith(("/events/", "/alarms/")) else {429}
+        # The events service answers 500 now and then when it is busy, or doesn't answer in time
+        events = path.startswith(("/events/", "/alarms/"))
+        retry = {429, 500} if events else {429}
+        slow = False
         for wait in (1, 2, 4, None):
-            response = await self.request(READS, method, path, body, media)
+            try:
+                response = await self.request(READS, method, path, body, media)
+            except TooSlow:
+                if slow or not events or wait is None:
+                    raise
+                slow = True  # try a slow search only once more
+                continue
             if response.status_code not in retry or wait is None:
                 break
             await asyncio.sleep(wait)
@@ -923,12 +941,19 @@ async def with_names(
 ) -> list[dict[str, Any]]:
     """Add the related names and a readable message to events or alarms."""
     names: dict[str, dict[str, Any]] = {}
-    for start in range(0, len(rows), 200):
-        ids = [r["id"] for r in rows[start : start + 200]]
-        data = await r1.read(
-            "POST", path, {"fields": RELATED_NAMES, "filters": {"id": ids, **filters}}
-        )
-        names |= {n["id"]: n for n in (data or {}).get("data") or [] if n.get("id")}
+    limit = asyncio.Semaphore(AT_ONCE)
+
+    async def look_up(ids: list[str]) -> None:
+        async with limit:
+            data = await r1.read(
+                "POST", path, {"fields": RELATED_NAMES, "filters": {"id": ids, **filters}}
+            )
+        names.update({n["id"]: n for n in (data or {}).get("data") or [] if n.get("id")})
+
+    await asyncio.gather(*(
+        look_up([r["id"] for r in rows[start : start + 200]])
+        for start in range(0, len(rows), 200)
+    ))
     for row in rows:
         found = names.get(row["id"], {})
         # For an AP's events, RUCKUS One gives the AP's serial number as the switch name
@@ -940,14 +965,69 @@ async def with_names(
     return rows
 
 
-def last_hours(hours: float) -> dict[str, str]:
+async def read_events(
+    sources: list[str], hours: float, severity: list[str] | None = None
+) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
+    """Read events, newest first. Returns them, the period, and a warning if any are missing.
+
+    A long period is read in parts of one or two days, newest first, so that one slow answer
+    doesn't lose the rest.
+    """
     if not 0 < hours <= 2160:
         raise ToolError("hours must be more than 0 and at most 2160 (90 days).")
     now = datetime.now(timezone.utc)
-    return {
-        "fromTime": (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "toTime": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
+    count = min(45, max(1, round(hours / 24)))
+    edges = [
+        (now - timedelta(hours=hours * i / count)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for i in range(count + 1)
+    ]
+    parts = [
+        {"fromTime": start, "toTime": end} for end, start in zip(edges, edges[1:], strict=False)
+    ]
+    filters: dict[str, Any] = {"entity_type": sources}
+    if severity:
+        filters["severity"] = severity
+    limit = asyncio.Semaphore(AT_ONCE)
+
+    async def read_part(part: dict[str, str]) -> tuple[list[dict[str, Any]], bool]:
+        async with limit:
+            return await r1.query("/events/query", EVENT_FIELDS, {**filters, **part})
+
+    tasks = [asyncio.create_task(read_part(p)) for p in parts]
+    try:
+        await asyncio.wait(tasks, timeout=EVENTS_WAIT)
+    finally:
+        for task in tasks:
+            task.cancel()  # does nothing to the ones that are done
+    answers = await asyncio.gather(*tasks, return_exceptions=True)
+    rows: dict[Any, dict[str, Any]] = {}  # by ID, as an event can be in two parts
+    gaps: list[list[str]] = []  # start and end of each missing stretch, newest first
+    missing, cut = 0, False
+    for part, answer in zip(parts, answers, strict=True):
+        if isinstance(answer, (ToolError, asyncio.CancelledError)):
+            missing += 1
+            if gaps and gaps[-1][0] == part["toTime"]:
+                gaps[-1][0] = part["fromTime"]
+            else:
+                gaps.append([part["fromTime"], part["toTime"]])
+        elif isinstance(answer, BaseException):
+            raise answer
+        else:
+            rows |= {r.get("id"): r for r in answer[0]}
+            cut = cut or not answer[1]
+    if missing == len(parts):
+        raise next((a for a in answers if isinstance(a, ToolError)), TooSlow(
+            "RUCKUS One took too long to return events. Try a shorter period or a single source."))
+    warnings = []
+    if gaps:
+        periods = "; ".join(" to ".join(gap) for gap in gaps)
+        warnings.append(f"RUCKUS One did not answer in time for these periods: {periods}.")
+    if cut:
+        warnings.append(f"There were too many events to read them all; {len(rows)} were read.")
+    period = {"fromTime": edges[-1], "toTime": edges[0]}
+    return list(rows.values()), period, (
+        {"warning": " ".join([*warnings, "Counts are partial."])} if warnings else {}
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -973,12 +1053,8 @@ async def list_events(
         severity: Only these severities. Many client failures are only Info.
         limit: Most events to return; "matched" always gives the full number
     """
-    period = last_hours(hours)
     sources = ["CLIENT", "AP", "SWITCH", "NETWORK"] if source == "all" else [source.upper()]
-    filters: dict[str, Any] = {"entity_type": sources, **period}
-    if severity:
-        filters["severity"] = severity
-    rows, complete = await r1.query("/events/query", EVENT_FIELDS, filters)
+    rows, period, gaps = await read_events(sources, hours, severity)
     shown = max(1, limit)
     named = await with_names("/events/metas/query", rows if search else rows[:shown], period)
     note = await add_aliases(named)
@@ -992,8 +1068,9 @@ async def list_events(
     fields = ["time", "message", "name", "severity", "entity_type", "alias", *EVENT_FIELDS[7:],
               *RELATED_NAMES]
     fields.remove("venueId")
-    return {**note, "since": period["fromTime"], "event_counts": count_by(matched, "name"),
-            **result(rows, complete, matched, fields, shown)}
+    return {**note, **gaps, "since": period["fromTime"],
+            "event_counts": count_by(matched, "name"),
+            **result(rows, True, matched, fields, shown)}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1672,10 +1749,7 @@ async def client_events(
     client: dict[str, Any], hours: float
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """One client's events, oldest first, and the period that was searched."""
-    period = last_hours(hours)
-    rows, complete = await r1.query(
-        "/events/query", EVENT_FIELDS, {"entity_type": ["CLIENT"], **period}
-    )
+    rows, period, gaps = await read_events(["CLIENT"], hours)
     # A Wi-Fi 7 client can appear under its link address or its MLD address
     macs = {mac_key(client.get(k)) for k in ("macAddress", "mldMacAddress")} - {""}
     mine = [
@@ -1687,13 +1761,7 @@ async def client_events(
         row["raw_message"] = row.get("message")
     await with_names("/events/metas/query", mine, period)
     mine.sort(key=lambda r: event_time(r) or datetime.min.replace(tzinfo=timezone.utc))
-    about: dict[str, Any] = {"since": period["fromTime"]}
-    if not complete:
-        about["warning"] = (
-            f"Only {len(rows)} client events were read, so some of this client's may be missing. "
-            "Use a shorter period."
-        )
-    return mine, about
+    return mine, {"since": period["fromTime"], **gaps}
 
 
 def event_brief(row: dict[str, Any]) -> dict[str, Any]:
@@ -1706,6 +1774,9 @@ def event_brief(row: dict[str, Any]) -> dict[str, Any]:
 @mcp.tool(annotations=READ_ONLY)
 async def list_client_aliases(search: str | None = None, limit: int = 200) -> dict[str, Any]:
     """List every saved client alias with its MAC address, whether or not the client is online.
+
+    "on_wifi" only says whether the client is on Wi-Fi now. Wired devices can have aliases too, and
+    they show false even when they are online.
 
     Args:
         search: Text to find in the alias, or a MAC address
@@ -1721,7 +1792,7 @@ async def list_client_aliases(search: str | None = None, limit: int = 200) -> di
     }
     rows = [
         {"alias": alias, "macAddress": ":".join(re.findall("..", mac)).upper(),
-         "connected": mac in ap_of, "apName": ap_of.get(mac)}
+         "on_wifi": mac in ap_of, "apName": ap_of.get(mac)}
         for mac, alias in sorted(aliases.items(), key=lambda a: a[1].casefold())
     ]
     matched = [
@@ -1729,7 +1800,7 @@ async def list_client_aliases(search: str | None = None, limit: int = 200) -> di
         if not search or search.strip().casefold() in r["alias"].casefold()
         or (same_text(search) or "").casefold() in r["macAddress"].casefold()
     ]
-    return result(rows, True, matched, ["alias", "macAddress", "connected", "apName"], limit)
+    return result(rows, True, matched, ["alias", "macAddress", "on_wifi", "apName"], limit)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1855,7 +1926,7 @@ async def get_client_roaming(device: str, hours: float = 24, limit: int = 50) ->
     Built from RUCKUS One's connect, roam and disconnect events. It records a move to another AP
     and a move to another band as the same event, so moves are told apart by the AP's name.
     "bounces" are quick returns to the AP the client had just left. Times on an AP are estimates:
-    a client can leave without an event.
+    a client can leave without an event, and the time before the first step is not counted.
 
     Args:
         device: The client's alias, MAC address, hostname or IP address
@@ -1937,6 +2008,10 @@ async def get_client_roaming(device: str, hours: float = 24, limit: int = 50) ->
                                sorted(time_on.items(), key=lambda t: -t[1])},
         "steps_total": len(steps), "steps": shown,
     }
+    if steps:
+        start = datetime.fromisoformat(about["since"])
+        out["minutes_before_first_step"] = round(
+            (steps[0]["when"] - start).total_seconds() / 60, 1)
     if found["connected"]:
         out["now"] = tidy(client, ["apInformation", "band", "radioStatus", "signalStatus"])
     return out
@@ -2135,12 +2210,8 @@ async def get_network_problems(hours: float = 24) -> dict[str, Any]:
     Args:
         hours: How far back to look for events, up to 2160 (90 days)
     """
-    period = last_hours(hours)
+    rows, period, gaps = await read_events(["CLIENT", "AP", "SWITCH", "NETWORK"], hours)
     alarms = await list_alarms(limit=20)
-    rows, complete = await r1.query(
-        "/events/query", EVENT_FIELDS,
-        {"entity_type": ["CLIENT", "AP", "SWITCH", "NETWORK"], **period},
-    )
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     problems = sorted((r for r in rows if is_problem(r)),
                       key=lambda r: event_time(r) or oldest, reverse=True)
@@ -2149,12 +2220,10 @@ async def get_network_problems(hours: float = 24) -> dict[str, Any]:
         row["raw_message"] = row.get("message")
     await with_names("/events/metas/query", counted, period)
     note = await add_aliases(counted)
-    out: dict[str, Any] = {**note, "since": period["fromTime"]}
-    if not complete:
-        out["warning"] = f"Only {len(rows)} events were read; use a shorter period for all."
     clients = [r for r in counted if str(r.get("entity_type")).upper() == "CLIENT"]
     return {
-        **out,
+        **note, **gaps,
+        "since": period["fromTime"],
         "active_alarm_count": alarms["matched"],
         "active_alarms": alarms["items"],
         "events_read": len(rows),

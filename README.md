@@ -174,6 +174,10 @@ another band as the same event, so the tool tells them apart by the AP's name.
 **Readings can be several minutes old.** RUCKUS One refreshed a client about every six minutes on
 the tenant we tested. `get_client_details` and `check_client_quality` say how old a reading is.
 
+**Long event searches can be slow.** They are read one or two days at a time, and a late answer is
+asked for once more. If part of the period still can't be read, the result has a warning that says
+which part.
+
 **Wi-Fi Calling:** the server can show how calls are set up, but not whether a call is recognized or
 prioritized. RUCKUS One's API describes a status for each client, but on the tenant we tested it
 sent none for any client, even while a phone had Wi-Fi Calling traffic. A missing status does not
@@ -205,10 +209,12 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   a switch and upgrading its firmware; and previews of switch port changes.
 - **Only against a simulated RUCKUS One:** making switch port changes, scheduling or cancelling an
   upgrade, failed client connections, and the other Wi-Fi network settings.
-- **Added in this fork, on a live tenant (North America):** client details, client quality and
-  Wi-Fi Calling profiles.
-- **Added in this fork, only against a simulated RUCKUS One:** the other added lookups, and the age
-  of readings. Run these checks with `uv run python tests/test_lookups.py`.
+- **Added in this fork, on a live tenant (North America):** aliases, client details and the age of
+  readings, client quality, roaming, Wi-Fi Calling profiles, network deployment, radio and steering
+  settings, and the problem summary.
+- **Added in this fork, only against a simulated RUCKUS One:** the list of predefined Wi-Fi Calling
+  carriers, and the handling of slow event searches. Run these checks with
+  `uv run python tests/test_lookups.py`.
 - **Not tested:** the Europe and Asia regions.
 
 ## License
