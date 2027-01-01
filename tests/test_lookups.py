@@ -219,7 +219,15 @@ async def test_quality():
         out = await r.check_client_quality("Alex-Phone", samples=3)
         assert out["summary"]["rssi"] == {"lowest": -63, "highest": -61, "average": -62.0}
         assert out["summary"]["trafficToClient_change"] == 200
-        assert out["summary"]["distinct_readings"] == 3
+        assert out["summary"]["distinct_readings"] == 3 and "warning" not in out["summary"]
+        # The same old reading again and again must not look like a steady signal
+        for stamp in ((NOW - timedelta(minutes=5)).isoformat(),
+                      str(int((NOW - timedelta(minutes=5)).timestamp() * 1000))):
+            tenant.clients[0]["lastUpdatedTime"] = stamp
+            out = await r.check_client_quality("Alex-Phone", samples=3)
+            assert out["summary"]["distinct_readings"] == 1 and "warning" in out["summary"]
+            assert 300 <= out["readings"][0]["age_seconds"] < 330
+            assert 300 <= (await r.get_client_details("Alex-Phone"))["reading_age_seconds"] < 330
         tenant.clients = tenant.clients[1:]
         await fails(r.check_client_quality("Alex-Phone"), "not connected")
         await fails(r.check_client_quality("tv-hostname", 12, 30), "at most 60")

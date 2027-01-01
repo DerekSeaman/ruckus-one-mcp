@@ -7,6 +7,31 @@ settings.
 
 This is an unofficial project. It is not affiliated with or supported by Ruckus Networks.
 
+## What this fork adds
+
+This is a fork of [cfhawaii/ruckus-one-mcp](https://github.com/cfhawaii/ruckus-one-mcp) with more
+lookups for troubleshooting Wi-Fi. Everything it adds is read-only.
+
+- **Find a client by name:** look one up by alias, hostname, MAC or IP address. Client, event and
+  alarm lists show saved aliases and can be searched by them.
+- **Client details:** AP, BSSID, band, channel, RSSI, SNR, noise floor, traffic and recent
+  problems in one answer, with the age of the reading.
+- **Roaming history:** moves between APs, band changes, time on each AP, and bouncing between two
+  APs.
+- **Wi-Fi Calling setup:** profiles, QoS priority, carrier gateways and the networks that use them.
+- **Where a Wi-Fi network is active:** its bands, VLAN and schedule in each venue and AP group.
+- **Radio and steering settings:** channels, width, power, load balancing, sticky client steering
+  and client admission control.
+- **Problem summary:** active alarms and recent problem events by type, AP, network and client.
+
+Things to ask:
+
+- "Show the Wi-Fi details for Alex's phone."
+- "How has the living room TV roamed in the last 24 hours?"
+- "Is anything wrong with the Wi-Fi today?"
+- "Which networks are on 6 GHz, and what channel width does the office AP use?"
+- "Which carriers are in my Wi-Fi Calling profiles, and what priority do they get?"
+
 ## Tools
 
 | Tool | What it does |
@@ -19,8 +44,8 @@ This is an unofficial project. It is not affiliated with or supported by Ruckus 
 | `list_switch_backups` | The configuration backups RUCKUS One holds for a switch |
 | `list_clients` | Clients: `wireless` or `switch` |
 | `list_client_aliases` | Every saved client alias, whether or not the client is online |
-| `get_client_details` | One client by alias, MAC, hostname or IP: AP, BSSID, channel, signal, traffic, Wi-Fi Calling status and recent problems |
-| `check_client_quality` | Several readings of a client's signal and traffic over up to a minute |
+| `get_client_details` | One client by alias, MAC, hostname or IP: AP, BSSID, channel, signal, traffic and recent problems |
+| `check_client_quality` | Several readings of a client's signal and traffic over up to a minute, and how old they are |
 | `get_client_roaming` | A client's moves between APs and bands, time on each AP, and quick bounces |
 | `list_wifi_networks`, `get_wifi_network` | Wi-Fi networks and their settings |
 | `get_wifi_network_deployment` | The bands, VLAN and schedule of a Wi-Fi network in each venue and AP group |
@@ -91,6 +116,26 @@ Apart from backups and upgrades, it can't create anything, and it can't delete a
    }
    ```
 
+   **Hermes Agent**, as a server in the agent's MCP settings. Put the four `R1_` values in that
+   agent's `.env` instead of this folder's.
+
+   ```json
+   {
+     "mcpServers": {
+       "ruckus-one": {
+         "command": "uv",
+         "args": ["--directory", "/path/to/ruckus-one-mcp", "run", "--frozen", "ruckus_one.py"],
+         "env": {
+           "R1_CLIENT_ID": "${R1_CLIENT_ID}",
+           "R1_CLIENT_SECRET": "${R1_CLIENT_SECRET}",
+           "R1_TENANT_ID": "${R1_TENANT_ID}",
+           "R1_REGION": "${R1_REGION}"
+         }
+       }
+     }
+   }
+   ```
+
 5. Restart the client. After changing `.env`, restart it again.
 
 ## How changes work
@@ -126,6 +171,14 @@ reach, such as its gateway or DNS server.
 `get_client_roaming` is built from events. RUCKUS One records a move to another AP and a move to
 another band as the same event, so the tool tells them apart by the AP's name.
 
+**Readings can be several minutes old.** RUCKUS One refreshed a client about every six minutes on
+the tenant we tested. `get_client_details` and `check_client_quality` say how old a reading is.
+
+**Wi-Fi Calling:** the server can show how calls are set up, but not whether a call is recognized or
+prioritized. RUCKUS One's API describes a status for each client, but on the tenant we tested it
+sent none for any client, even while a phone had Wi-Fi Calling traffic. A missing status does not
+mean that Wi-Fi Calling is off.
+
 RUCKUS One's public API has no lookup for **AI incidents**, so this server can't list them. See
 them in the dashboard under AI Assurance, or have RUCKUS One send them to a
 [webhook](https://docs.ruckus.cloud/webhooks/incidents).
@@ -152,9 +205,10 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   a switch and upgrading its firmware; and previews of switch port changes.
 - **Only against a simulated RUCKUS One:** making switch port changes, scheduling or cancelling an
   upgrade, failed client connections, and the other Wi-Fi network settings.
-- **Only against a simulated RUCKUS One, with `uv run python tests/test_lookups.py`:** the lookups
-  of aliases, single clients, quality, roaming, Wi-Fi Calling, deployments, radio and steering
-  settings, and network problems.
+- **Added in this fork, on a live tenant (North America):** client details, client quality and
+  Wi-Fi Calling profiles.
+- **Added in this fork, only against a simulated RUCKUS One:** the other added lookups, and the age
+  of readings. Run these checks with `uv run python tests/test_lookups.py`.
 - **Not tested:** the Europe and Asia regions.
 
 ## License

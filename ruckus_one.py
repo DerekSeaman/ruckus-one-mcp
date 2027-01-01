@@ -1610,6 +1610,19 @@ def event_time(row: dict[str, Any]) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
+def seconds_old(value: Any) -> int | None:
+    """Tell how long ago RUCKUS One last updated a client, given its lastUpdatedTime."""
+    try:
+        if re.fullmatch(r"\d{13}", str(value)):
+            when = datetime.fromtimestamp(int(value) / 1000, timezone.utc)
+        else:
+            when = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    when = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    return max(0, round((datetime.now(timezone.utc) - when).total_seconds()))
+
+
 def local_time(when: datetime | None) -> str | None:
     return when.astimezone().isoformat(timespec="seconds") if when else None
 
@@ -1721,11 +1734,15 @@ async def list_client_aliases(search: str | None = None, limit: int = 200) -> di
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_client_details(device: str, hours: float = 24) -> dict[str, Any]:
-    """Get one Wi-Fi client's connection, signal, traffic, Wi-Fi Calling status and recent problems.
+    """Get one Wi-Fi client's connection, signal, traffic and recent problems.
 
-    Includes the AP, BSSID, SSID, VLAN, band, channel, RSSI, SNR and noise floor. These are the
-    latest values RUCKUS One has; use check_client_quality to see whether they are steady, and
+    Includes the AP, BSSID, SSID, VLAN, band, channel, RSSI, SNR and noise floor. RUCKUS One can
+    take several minutes to refresh these; "reading_age_seconds" says how old they are. Use
     get_client_roaming for moves between APs.
+
+    This can't tell whether a Wi-Fi call is recognized or prioritized. wifiCallingEnabled and
+    wifiCallingStatus are shown if RUCKUS One sends them, but it may leave them out even during a
+    call. If they are missing, the answer is unknown, not "off".
 
     Args:
         device: The client's alias, MAC address, hostname or IP address
@@ -1739,6 +1756,7 @@ async def get_client_details(device: str, hours: float = 24) -> dict[str, Any]:
     return {
         **found["note"],
         "connected": found["connected"],
+        **without_nulls({"reading_age_seconds": seconds_old(client.get("lastUpdatedTime"))}),
         "client": tidy(client, CLIENT_SOURCES["wireless"][1]),
         "events": {
             **about,
@@ -1754,10 +1772,12 @@ async def get_client_details(device: str, hours: float = 24) -> dict[str, Any]:
 async def check_client_quality(
     device: str, samples: int = 6, interval_seconds: int = 10
 ) -> dict[str, Any]:
-    """Read one connected client's signal and traffic several times, such as during a test call.
+    """Read one connected client's signal and traffic several times, for up to a minute.
 
-    It takes samples x interval_seconds to answer, at most 60 seconds. RUCKUS One decides how often
-    it refreshes its values, so "distinct_readings" says how many of the samples were new.
+    RUCKUS One can take several minutes to refresh a client, so all samples may be the same old
+    reading. "distinct_readings" says how many were really different, and only those count in the
+    summary. To follow a longer period, such as a phone call, call this again some minutes later
+    and compare the readings.
 
     Args:
         device: The client's alias, MAC address, hostname or IP address
@@ -1789,7 +1809,8 @@ async def check_client_quality(
             continue
         readings.append({
             "time": at, "connected": True,
-            "refreshed": row.get("lastUpdatedTime"), "band": row.get("band"),
+            "refreshed": row.get("lastUpdatedTime"),
+            "age_seconds": seconds_old(row.get("lastUpdatedTime")), "band": row.get("band"),
             "ap": (row.get("apInformation") or {}).get("name"),
             "channel": (row.get("radioStatus") or {}).get("channel"),
             **{k: (row.get("signalStatus") or {}).get(k)
@@ -1798,8 +1819,19 @@ async def check_client_quality(
                for k in ("trafficToClient", "trafficFromClient", "framesDropped")},
             "wifiCalling": without_nulls(row.get("wifiCallingStatus") or {}) or None,
         })
-    good = [r for r in readings if r["connected"]]
-    summary: dict[str, Any] = {"connected_samples": f"{len(good)} of {samples}"}
+    answered = [r for r in readings if r["connected"]]
+    # Without a refresh time, a reading counts as new if any of its values changed
+    good = list({
+        str(r["refreshed"] or [v for k, v in r.items() if k != "time"]): r for r in answered
+    }.values())
+    summary: dict[str, Any] = {
+        "connected_samples": f"{len(answered)} of {samples}", "distinct_readings": len(good),
+    }
+    if len(good) == 1:
+        summary["warning"] = (
+            "RUCKUS One sent no new reading during this check, so it can't show whether the signal "
+            "is steady. Try again in a few minutes."
+        )
     for key in ("rssi", "snr", "noiseFloor"):
         values = [r[key] for r in good if isinstance(r[key], (int, float))]
         if values:
@@ -1811,10 +1843,6 @@ async def check_client_quality(
             summary[f"{key}_change"] = last - first
     for key in ("ap", "band", "channel", "health"):
         summary[f"{key}_seen"] = list(dict.fromkeys(r[key] for r in good if r[key] is not None))
-    summary["distinct_readings"] = len({
-        json.dumps({k: v for k, v in r.items() if k != "time"}, sort_keys=True, default=str)
-        for r in good
-    })
     return {**found["note"], "client": client.get("alias") or client.get("hostname") or mac,
             "macAddress": mac, "summary": summary,
             "readings": [without_nulls(r) for r in readings]}
@@ -1918,8 +1946,8 @@ async def get_client_roaming(device: str, hours: float = 24, limit: int = 50) ->
 async def list_wifi_calling_profiles() -> dict[str, Any]:
     """List Wi-Fi Calling profiles with their QoS priority, carriers and Wi-Fi networks.
 
-    A profile does nothing until a Wi-Fi network uses it. To see whether a phone's calls are
-    recognized, look at wifiCallingStatus in get_client_details during a call.
+    A profile does nothing until a Wi-Fi network uses it. This shows how calls are set up to be
+    treated, not whether a call is recognized, which RUCKUS One's API may not report at all.
     """
     fields = ["id", "name", "qosPriority", "wifiNetworkIds", "epdgs"]
     rows, complete = await r1.query("/wifiCallingServiceProfiles/query", fields)
