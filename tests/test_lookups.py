@@ -10,6 +10,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import httpx2
 
@@ -63,6 +64,7 @@ class Tenant:
     def __init__(self):
         self.seen, self.deny, self.only_v1, self.reads = [], "", False, 0
         self.slow, self.too_slow = [], lambda request_number, end: False
+        self.names_asked, self.names_slow = 0, False
         self.clients = [
             client(PHONE, "iPhone", "Office", -60, mldMacAddress=MLD, wifiCallingEnabled=True,
                    wifiCallingStatus={"carrierName": "Carrier", "qosPriority": "Voice"}),
@@ -112,6 +114,9 @@ class Tenant:
             return rows([dict(e) for e, _ in EVENTS if e["entity_type"] in f["entity_type"]
                          and start <= datetime.fromisoformat(e["event_datetime"]) <= end])
         if path == "/events/metas/query":
+            self.names_asked += len(body["filters"]["id"])
+            if self.names_slow:
+                raise httpx2.ReadTimeout("slow", request=request)
             return rows([{"id": e["id"], "apName": ap, "networkName": "Home"}
                          for e, ap in EVENTS if e["id"] in body["filters"]["id"]])
         group = "/venues/v1/wifiNetworks/n1/apGroups/g1/settings"
@@ -200,9 +205,43 @@ async def test_details():
     out = await r.get_client_details("Alex-Phone")
     assert out["client"]["wifiCallingStatus"]["qosPriority"] == "Voice"
     assert out["client"]["apInformation"]["bssid"] and out["client"]["radioStatus"]["channel"] == 36
-    assert out["events"]["problem_count"] == 0 and len(out["events"]["latest"]) == 5
+    latest = out["events"]["latest_other_events"]
+    assert out["events"]["problem_count"] == 0 and len(latest) == 5
+    assert not any("alias" in e or "hostname" in e for e in latest)
+    # Only the event under the phone's other address still says which address it was
+    assert [e["clientMac"] for e in latest if "clientMac" in e] == [MLD]
+    assert latest[0]["apName"] == "Office" and latest[0]["time"] > latest[-1]["time"]
     out = await r.get_client_details("tv-hostname")
     assert out["events"]["problem_count"] == 1  # being unblocked is not a problem
+    assert [e["name"] for e in out["events"]["latest_problems"]] == ["UserAuthFailed"]
+    assert [e["name"] for e in out["events"]["latest_other_events"]] == [
+        "UserUnBlockByBarringRule"]
+
+
+async def test_event_repeats():
+    start()
+    before = EVENTS[:]
+    ids = {"apMac": "11:22:33:44:55:66", "serialNumber": "S1", "ssid": "Home"}
+    try:
+        EVENTS[:] = [
+            (event("r1", 1, "UserConnected", "x", hostname="iPhone", macAddress=PHONE, **ids),
+             "Office"),
+            (event("r2", 2, "UserConnected", "x", TV, hostname="tv", **ids | {"ssid": "TVs"}),
+             None),
+        ]
+        named, unnamed = (await r.list_events())["items"]
+        assert named["alias"] == "Alex-Phone" and named["apName"] == "Office"
+        assert named["clientMac"] == PHONE and named["ssid"] == "Home"
+        assert not {"hostname", "apMac", "serialNumber", "networkName", "macAddress"} & set(named)
+        # Without an alias or AP name, the other identifiers are all there is
+        assert unnamed["hostname"] == "tv" and unnamed["serialNumber"] == "S1"
+        assert unnamed["apMac"] and unnamed["networkName"] == "Home" and unnamed["ssid"] == "TVs"
+        full = (await r.list_events(detail="full"))["items"][0]
+        assert full["hostname"] == "iPhone" and full["serialNumber"] == "S1" and full["apMac"]
+        out = await r.list_events(search="11:22:33:44:55:66", limit=1)  # still searchable
+        assert (out["total"], out["matched"], out["returned"]) == (2, 2, 1)
+    finally:
+        EVENTS[:] = before
 
 
 async def test_roaming():
@@ -361,6 +400,52 @@ async def test_slow_events():
         assert out["total"] == len(EVENTS) and out["warning"].count(" to ") == 1
     finally:
         r.r1.query, r.EVENTS_WAIT = query, wait
+
+
+async def test_many_names():
+    """A long search must not look up the same few names for thousands of events."""
+    before = EVENTS[:]
+
+    def many(ap_of):
+        return [(event(f"m{i}", i / 10, "Jam", "Jamming at @@apName", None, "Warning", "AP",
+                       serialNumber=f"S{i % 2}"), ap_of(i)) for i in range(1, 3001)]
+    try:
+        tenant = start()
+        EVENTS[:] = many(lambda i: f"AP-{i % 2}")
+        out = await r.list_events(search="ap-1", group_by=["ap"])
+        assert out["groups"] == [{"ap": "AP-1", "count": 1500}] and "warning" not in out
+        assert tenant.names_asked == 10  # five for each AP
+
+        tenant = start()  # an AP that was renamed has its names looked up one by one
+        EVENTS[:] = many(lambda i: "AP-0" if i % 2 == 0 else "New" if i < 100 else "Old")
+        out = await r.list_events(group_by=["ap"])
+        assert {g["ap"]: g["count"] for g in out["groups"]} == {
+            "AP-0": 1500, "Old": 1450, "New": 50}
+        assert 1500 < tenant.names_asked < 1520
+
+        tenant = start()  # names that come too late don't lose the events
+        tenant.names_slow = True
+        out = await r.list_events(search="jamming", limit=1)
+        assert out["matched"] == 3000 and "names of 3000 of 3000 events" in out["warning"]
+        assert "warning" in await r.get_network_problems()
+
+        query = r.r1.read
+        tenant.names_slow = False
+
+        async def stuck(method, path, *args):
+            if "metas" in path:
+                await asyncio.sleep(60)
+            return await query(method, path, *args)
+
+        with mock.patch.object(r.r1, "read", stuck), mock.patch.object(r, "NAMES_WAIT", 0.2):
+            out = await r.list_events(search="jamming", limit=1)
+            assert out["matched"] == 3000 and "Use a shorter period" in out["warning"]
+            assert "warning" in await r.list_alarms()
+        tenant.deny = "metas"
+        await fails(r.list_events(search="jamming"), "HTTP 403")  # an error that won't pass
+    finally:
+        EVENTS[:] = before
+    assert r.EVENTS_WAIT + r.NAMES_WAIT <= 240  # Hermes gives up after 300 seconds
 
 
 async def test_only_reads():

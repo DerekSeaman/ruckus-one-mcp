@@ -59,7 +59,7 @@ Things to ask:
 | `get_radio_settings` | Channel, width and power settings of an AP or venue |
 | `get_steering_settings` | Load balancing, sticky client steering and admission control of an AP or venue |
 | `get_network_problems` | Active alarms and recent problem events, counted by type, AP, network and client |
-| `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back, or counts by AP, channel, client, hour and more with `group_by` |
+| `list_events` | What happened to clients, APs, switches and Wi-Fi networks, up to 90 days back, or counts by AP, channel, client, hour and more with `group_by`. `detail="full"` adds IDs of things already named |
 | `list_alarms` | Active or cleared alarms |
 | `ping_from_ap`, `traceroute_from_ap` | Tests run by an AP toward an address you give |
 | `reboot_ap` | **Change:** reboots one AP |
@@ -248,7 +248,7 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   upgrade, failed client connections, and the other Wi-Fi network settings.
 - **Added in this fork, on a live tenant (North America):** aliases, client details and the age of
   readings, client quality, roaming, Wi-Fi Calling profiles, network deployment, radio and steering
-  settings, the problem summary, event searches over 14 days, and event counts by AP, channel, day
+  settings, the problem summary, event searches over 90 days, and event counts by AP, channel, day
   and hour.
 - **Added in this fork, only against a simulated RUCKUS One:** the list of predefined Wi-Fi Calling
   carriers, and what happens when an event search gets a late answer or none.

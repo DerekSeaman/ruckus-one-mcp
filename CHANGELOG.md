@@ -2,6 +2,31 @@
 
 What changed for people who use this server, newest first.
 
+## [1.2.0] - 2027-01-01
+
+Event lists and client details are about a quarter smaller, because they no longer say the same
+thing twice. Long event searches are also much faster. Your setup stays the same.
+
+### Fixed
+
+- **Long event searches no longer run until your MCP client gives up.** Searching or counting by AP
+  or network name looked up those names for every event. Now each is looked up only a few times. If
+  RUCKUS One is still too slow, you get the events that arrived and a warning about what is missing.
+
+### Changed
+
+- **Events no longer repeat themselves.** When an event gives an AP's name, `list_events` leaves out
+  the AP's MAC address and serial number. When a client has an alias, it leaves out the hostname.
+  You can still search by all of them.
+- **Client details list each event once.** `get_client_details` now has the newest problems in
+  `latest_problems` and the newest other events in `latest_other_events`. Before, `latest` could
+  repeat the problems.
+
+### Upgrading
+
+- **If a saved prompt or script needs those IDs from `list_events`,** have it use `detail="full"`.
+- **If a script reads `latest` from `get_client_details`,** change it to `latest_other_events`.
+
 ## [1.1.0] - 2027-01-01
 
 This version uses far fewer of your AI model's tokens when it lists clients or looks for patterns
@@ -45,5 +70,6 @@ These are estimates from simulated data. Yours depend on your network and AI mod
 The first release of this fork. It adds 11 read-only tools for troubleshooting Wi-Fi. See the
 [release notes][1.0.0].
 
+[1.2.0]: https://github.com/DerekSeaman/ruckus-one-mcp/releases/tag/v1.2.0
 [1.1.0]: https://github.com/DerekSeaman/ruckus-one-mcp/releases/tag/v1.1.0
 [1.0.0]: https://github.com/DerekSeaman/ruckus-one-mcp/releases/tag/v1.0.0
