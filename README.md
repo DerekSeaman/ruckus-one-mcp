@@ -248,7 +248,7 @@ them in the dashboard under AI Assurance, or have RUCKUS One send them to a
   upgrade, failed client connections, and the other Wi-Fi network settings.
 - **Added in this fork, on a live tenant (North America):** aliases, client details and the age of
   readings, client quality, roaming, Wi-Fi Calling profiles, network deployment, radio and steering
-  settings, the problem summary, event searches over 14 days, and event counts by AP, channel, day
+  settings, the problem summary, event searches over 90 days, and event counts by AP, channel, day
   and hour.
 - **Added in this fork, only against a simulated RUCKUS One:** the list of predefined Wi-Fi Calling
   carriers, and what happens when an event search gets a late answer or none.
