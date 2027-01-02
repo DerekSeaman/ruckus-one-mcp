@@ -39,7 +39,9 @@ MAX_PAGES = 20
 ACTIVITY_WAIT = 60  # seconds to wait for RUCKUS One to finish a change
 ACTIVITY_APPEARS = 15  # seconds until a change that can be followed should be listed
 EVENT_TIMEOUT = 60.0  # seconds to wait for each page of events, which can be slow to arrive
-EVENTS_WAIT = 200  # seconds for a whole event search; what has arrived by then is used
+# Together these must stay well under 300 seconds, after which MCP clients such as Hermes give up
+EVENTS_WAIT = 150  # seconds for reading events; what has arrived by then is used
+NAMES_WAIT = 60  # seconds for looking up the names that events refer to
 AT_ONCE = 3  # event requests to send at the same time
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 WRITES = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False)
@@ -981,9 +983,14 @@ def same_text(search: str | None) -> str | None:
 
 async def with_names(
     path: str, rows: list[dict[str, Any]], filters: dict[str, Any]
-) -> list[dict[str, Any]]:
-    """Add the related names and a readable message to events or alarms."""
-    names: dict[str, dict[str, Any]] = {}
+) -> dict[str, str]:
+    """Add the related names and a readable message to events or alarms.
+
+    Returns a warning if some names could not be read in time.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + NAMES_WAIT
+    names: dict[str, dict[str, Any]] = {}  # an empty entry means RUCKUS One has no names for it
     limit = asyncio.Semaphore(AT_ONCE)
 
     async def look_up(ids: list[str]) -> None:
@@ -991,12 +998,46 @@ async def with_names(
             data = await r1.read(
                 "POST", path, {"fields": RELATED_NAMES, "filters": {"id": ids, **filters}}
             )
-        names.update({n["id"]: n for n in (data or {}).get("data") or [] if n.get("id")})
+        found = {n["id"]: n for n in (data or {}).get("data") or [] if n.get("id")}
+        names.update({i: {k: found.get(i, {}).get(k) for k in RELATED_NAMES} for i in ids})
 
-    await asyncio.gather(*(
-        look_up([r["id"] for r in rows[start : start + 200]])
-        for start in range(0, len(rows), 200)
-    ))
+    async def look_up_all(ids: list[str]) -> None:
+        tasks = [
+            asyncio.create_task(look_up(ids[start : start + 200]))
+            for start in range(0, len(ids), 200)
+        ]
+        if not tasks:
+            return
+        try:
+            await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()))
+        finally:
+            for task in tasks:
+                task.cancel()  # does nothing to the ones that are done
+        for answer in await asyncio.gather(*tasks, return_exceptions=True):
+            if isinstance(answer, Exception) and not isinstance(answer, TooSlow):
+                raise answer
+
+    ids = [r["id"] for r in rows]
+    if len(ids) > 200:
+        # Events of the same AP, network and venue share their names. Look up a few of each, and
+        # reuse the names only if those agree, as an AP can be renamed.
+        alike: dict[tuple, list[str]] = {}
+        for row in rows:
+            if row.get("serialNumber") or row.get("apMac"):
+                key = tuple(str(row.get(k)) for k in (
+                    "entity_type", "entityType", "serialNumber", "apMac", "ssid", "venueId"))
+                alike.setdefault(key, []).append(row["id"])
+        samples = {
+            key: [same[round(n * (len(same) - 1) / 4)] for n in range(5)]
+            for key, same in alike.items()
+        }
+        await look_up_all(list(dict.fromkeys(i for some in samples.values() for i in some)))
+        for key, some in samples.items():
+            first = names.get(some[0])
+            if first is not None and all(names.get(i) == first for i in some):
+                names.update(dict.fromkeys(alike[key], first))
+        ids = [i for i in ids if i not in names]
+    await look_up_all(ids)
     for row in rows:
         found = names.get(row["id"], {})
         # For an AP's events, RUCKUS One gives the AP's serial number as the switch name
@@ -1005,7 +1046,17 @@ async def with_names(
             if found.get(k) and found[k] != row.get("serialNumber")
         }
         row["message"] = render(row)
-    return rows
+    missing = sum(r["id"] not in names for r in rows)
+    return {"warning": (
+        f"RUCKUS One did not give the AP, network and venue names of {missing} of {len(rows)} "
+        "events in time. Searches and counts by those names are partial. Use a shorter period."
+    )} if missing else {}
+
+
+def join_warnings(*notes: dict[str, Any]) -> dict[str, str]:
+    """Combine the warnings of several steps into one."""
+    found = [n["warning"] for n in notes if n.get("warning")]
+    return {"warning": " ".join(found)} if found else {}
 
 
 async def read_events(
@@ -1170,17 +1221,17 @@ async def list_events(
         for row in rows:
             row["channel"] = message_channel(row)
     if search or {"ap", "network", "switch"} & set(groups):
-        named = await with_names("/events/metas/query", rows, period)
+        named = rows
     else:
-        named = rows if groups else await with_names(
-            "/events/metas/query", rows[:shown], period)
+        named = [] if groups else rows[:shown]
+    gaps = join_warnings(gaps, await with_names("/events/metas/query", named, period))
+    named = named or rows
     note = await add_aliases(named) if search or not groups or "client" in groups else {}
     matched = [r for r in named if matches(r, same_text(search))] if search else rows
     if groups:
         about = {"since": period["fromTime"], "time_zone": f"{datetime.now().astimezone():%Z}"}
         counted = group_events(matched, groups, shown)
-        warning = " ".join(w["warning"] for w in (gaps, counted) if "warning" in w)
-        return {**note, **about, **counted, **({"warning": warning} if warning else {})}
+        return {**note, **about, **counted, **join_warnings(gaps, counted)}
     for row in matched[:shown]:
         try:
             when = datetime.fromisoformat(str(row["event_datetime"])).astimezone()
@@ -1220,13 +1271,15 @@ async def list_alarms(
     if source != "all":
         rows = [r for r in rows if str(r.get("entityType") or "").upper() == source.upper()]
     shown = max(1, limit)
-    named = await with_names("/alarms/metas/query", rows if search else rows[:shown], kind)
+    named = rows if search else rows[:shown]
+    slow = await with_names("/alarms/metas/query", named, kind)
     note = await add_aliases(named)
     matched = [r for r in named if matches(r, same_text(search))] if search else rows
     fields = ["startTime", "clearTime", "clearedBy", "message", "name", "severity",
               "entityType", "alias", *ALARM_FIELDS[7:-1], *RELATED_NAMES]
-    return {**note, "severity_counts": count_by(matched, "severity"),
-            **result(rows, complete, matched, fields, shown)}
+    out = result(rows, complete, matched, fields, shown)
+    return {**note, "severity_counts": count_by(matched, "severity"), **out,
+            **join_warnings(out, slow)}
 
 
 def test_target(target: str) -> str:
@@ -1890,7 +1943,7 @@ async def client_events(
     ]
     for row in mine:
         row["raw_message"] = row.get("message")
-    await with_names("/events/metas/query", mine, period)
+    gaps = join_warnings(gaps, await with_names("/events/metas/query", mine, period))
     mine.sort(key=lambda r: event_time(r) or datetime.min.replace(tzinfo=timezone.utc))
     return mine, {"since": period["fromTime"], **gaps}
 
@@ -2353,15 +2406,15 @@ async def get_network_problems(hours: float = 24) -> dict[str, Any]:
     Args:
         hours: How far back to look for events, up to 2160 (90 days)
     """
-    rows, period, gaps = await read_events(["CLIENT", "AP", "SWITCH", "NETWORK"], hours)
-    alarms = await list_alarms(limit=20)
+    (rows, period, gaps), alarms = await asyncio.gather(
+        read_events(["CLIENT", "AP", "SWITCH", "NETWORK"], hours), list_alarms(limit=20))
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     problems = sorted((r for r in rows if is_problem(r)),
                       key=lambda r: event_time(r) or oldest, reverse=True)
     counted = problems[:1000]
     for row in counted:
         row["raw_message"] = row.get("message")
-    await with_names("/events/metas/query", counted, period)
+    gaps = join_warnings(gaps, await with_names("/events/metas/query", counted, period))
     note = await add_aliases(counted)
     clients = [r for r in counted if str(r.get("entity_type")).upper() == "CLIENT"]
     return {

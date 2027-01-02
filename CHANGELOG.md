@@ -5,7 +5,13 @@ What changed for people who use this server, newest first.
 ## [1.2.0] - 2027-01-01
 
 Event lists and client details are about a quarter smaller, because they no longer say the same
-thing twice. Your setup stays the same.
+thing twice. Long event searches are also much faster. Your setup stays the same.
+
+### Fixed
+
+- **Long event searches no longer run until your MCP client gives up.** Searching or counting by AP
+  or network name looked up those names for every event. Now each is looked up only a few times. If
+  RUCKUS One is still too slow, you get the events that arrived and a warning about what is missing.
 
 ### Changed
 
