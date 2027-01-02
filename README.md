@@ -121,15 +121,22 @@ Apart from backups and upgrades, it can't create anything, and it can't delete a
    }
    ```
 
-   **Hermes Agent**, as a server in the agent's MCP settings. Put the four `R1_` values in that
-   agent's `.env` instead of this folder's.
+   **Hermes Agent**, in the agent's MCP settings. If other servers are already listed, add only the
+   `"ruckus-one"` entry next to them. Put the four `R1_` values in that agent's `.env` instead of
+   this folder's: `~/.hermes/.env`, or `~/.hermes/profiles/<name>/.env` for a named profile.
 
    ```json
    {
      "mcpServers": {
        "ruckus-one": {
          "command": "uv",
-         "args": ["--directory", "/path/to/ruckus-one-mcp", "run", "--frozen", "ruckus_one.py"],
+         "args": [
+           "--directory",
+           "/path/to/ruckus-one-mcp",
+           "run",
+           "--frozen",
+           "ruckus_one.py"
+         ],
          "env": {
            "R1_CLIENT_ID": "${R1_CLIENT_ID}",
            "R1_CLIENT_SECRET": "${R1_CLIENT_SECRET}",
